@@ -94,8 +94,7 @@ button:hover {
 #custom-pacman,
 #custom-yay,
 #custom-gpu,
-#custom-wg,
-#keyboard-state {
+#custom-wg {
     background: rgba(0, 0, 0, 0.85);
     color: #ffffff;
     border-radius: 8px;
@@ -142,16 +141,6 @@ button:hover {
 }
 
 #tray > .needs-attention {
-    color: #ebcb8b;
-}
-
-/* Keyboard state */
-
-#keyboard-state > label {
-    padding: 0 4px;
-}
-
-#keyboard-state > label.locked {
     color: #ebcb8b;
 }
 
