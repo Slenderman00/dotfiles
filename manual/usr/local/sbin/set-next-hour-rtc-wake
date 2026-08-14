@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RTC="/sys/class/rtc/rtc0/wakealarm"
+MIN_AHEAD_SECONDS=$((30 * 60))
+
+now="$(date +%s)"
+minimum="$((now + MIN_AHEAD_SECONDS))"
+
+# Next top-of-hour strictly after now + MIN_AHEAD_SECONDS
+target="$(( ((minimum / 3600) + 1) * 3600 ))"
+
+echo 0 > "$RTC"
+echo "$target" > "$RTC"
+
+actual="$(cat "$RTC")"
+
+if [[ "$actual" != "$target" ]]; then
+  echo "ERROR: RTC wake alarm mismatch. Wanted $target, got $actual" >&2
+  exit 1
+fi
+
+echo "RTC wake alarm set for: $(date -d "@$target")"

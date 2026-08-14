@@ -64,9 +64,9 @@ def main():
     if args.connectdisconnect:
         if connected:
             interface_use = output.split('\n')[0].split(':')[1].replace(' ', '', 1)
-            subprocess.call(['sudo', 'wg-quick', 'down', interface_use])
+            subprocess.call(['wg-quick', 'down', interface_use])
         else:
-            subprocess.call(['sudo', 'wg-quick', 'up', get_current_name()])
+            subprocess.call(['wg-quick', 'up', get_current_name()])
 
     if args.next:
         set_next()

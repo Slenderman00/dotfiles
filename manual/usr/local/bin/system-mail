@@ -1,0 +1,28 @@
+#!/bin/bash
+# Default email recipient
+TO_EMAIL="private@joar.me"
+# Check for the -e flag and extract the email address
+while getopts "e:" opt; do
+    case $opt in
+        e)
+            TO_EMAIL="$OPTARG"
+            ;;
+        *)
+            echo "Usage: $0 [-e email] [subject]"
+            exit 1
+            ;;
+    esac
+done
+# Remove the processed options
+shift $((OPTIND - 1))
+# Check if subject is provided as a command line argument
+if [ "$1" ]; then
+    SUBJECT="$1"
+    shift  # Remove the first argument (subject) to handle any additional args
+else
+    SUBJECT="System Alert"
+fi
+# Get the piped content
+CONTENT=$(cat)
+# Send email with the provided or default subject and recipient
+echo -e "To: $TO_EMAIL\nFrom: system@joar.me\nSubject: $SUBJECT\n\n$CONTENT" | msmtp --from=system@joar.me -t

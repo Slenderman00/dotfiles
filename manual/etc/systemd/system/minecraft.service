@@ -1,0 +1,14 @@
+[Unit]
+Description=Minecraft Server
+After=network.target
+[Service]
+User=minecraft
+Group=minecraft
+WorkingDirectory=/home/minecraft/minecraft_server
+ExecStart=/usr/bin/bash /home/minecraft/minecraft_server/start.sh
+StandardOutput=append:/home/minecraft/minecraft_server/server.log
+StandardError=append:/home/minecraft/minecraft_server/server.log
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

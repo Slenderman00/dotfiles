@@ -1,0 +1,39 @@
+#!/usr/bin/python
+
+import whoisit
+import argparse
+def get_abuse_or_fallback(results):
+    # Try to get the abuse contact email
+    abuse_entities = results.get('entities', {}).get('abuse', [])
+    if abuse_entities:
+        abuse_email = abuse_entities[0].get('email')
+        if abuse_email:
+            return abuse_email
+    # Fallback to registrant, administrative, or technical email
+    for contact_type in ['registrant', 'administrative', 'technical']:
+        entities = results.get('entities', {}).get(contact_type, [])
+        if entities:
+            fallback_email = entities[0].get('email')
+            if fallback_email:
+                return fallback_email
+    # If no email is found
+    return None
+def main():
+    # Initialize argument parser
+    parser = argparse.ArgumentParser(description="Fetch abuse or fallback email for an IP address.")
+    parser.add_argument("ip", help="The IP address to query.")
+    args = parser.parse_args()
+    # Initialize whoisit
+    whoisit.bootstrap()
+    # Fetch IP information
+    try:
+        results = whoisit.ip(args.ip)
+        email = get_abuse_or_fallback(results)
+        if email:
+            print(email)
+        else:
+            print("No contact email found.")
+    except Exception as e:
+        print(f"Error: {e}")
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+[Unit]
+Description=Reverse SSH Tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=joar
+ExecStart=/usr/bin/autossh -M 0 -N \
+  -i /home/joar/.ssh/id_ed25519_tunnel \
+  -o "ServerAliveInterval 30" \
+  -o "ServerAliveCountMax 3" \
+  -o "ExitOnForwardFailure yes" \
+  -R 2222:localhost:22 \
+  tunnel@ssh.joar.me
+
+Restart=always
+RestartSec=5
+
+# Prevent rapid restart spam
+StartLimitInterval=0
+
+[Install]
+WantedBy=multi-user.target

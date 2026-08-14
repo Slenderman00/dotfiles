@@ -1,0 +1,6 @@
+[Unit]
+Description=Set RTC wake alarm to next top of hour
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/set-next-hour-rtc-wake

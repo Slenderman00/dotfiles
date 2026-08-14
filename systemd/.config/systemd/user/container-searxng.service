@@ -1,0 +1,43 @@
+# container-searxng.service
+# based on podman generate systemd output, edited for absolute volume paths
+# Wed Jan 21 12:54:58 CET 2026
+
+[Unit]
+Description=Podman container-searxng.service
+Documentation=man:podman-generate-systemd(1)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=%t/containers
+
+[Service]
+Environment=PODMAN_SYSTEMD_UNIT=%n
+Restart=on-failure
+TimeoutStopSec=70
+
+ExecStart=/usr/bin/podman run \
+        --cidfile=%t/%n.ctr-id \
+        --cgroups=no-conmon \
+        --rm \
+        --sdnotify=conmon \
+        --replace \
+        --name searxng \
+        -d \
+        -p 127.0.0.1:8888:8080 \
+        -v /home/joar/searxng/config:/etc/searxng:Z \
+        -v /home/joar/searxng/data:/var/cache/searxng:Z \
+        docker.io/searxng/searxng:latest
+
+ExecStop=/usr/bin/podman stop \
+        --ignore -t 10 \
+        --cidfile=%t/%n.ctr-id
+
+ExecStopPost=/usr/bin/podman rm \
+        -f \
+        --ignore -t 10 \
+        --cidfile=%t/%n.ctr-id
+
+Type=notify
+NotifyAccess=all
+
+[Install]
+WantedBy=default.target
