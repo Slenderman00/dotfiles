@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TABLET="${TABLET:-remarkable}"
+XOCHITL_DIR="/home/root/.local/share/remarkable/xochitl"
+REMOTE_TMP="/tmp/rm-push-pdf"
+
+usage() {
+  echo "usage:"
+  echo "  rm-push-pdf file.pdf [more.pdf ...]"
+  echo "  rm-push-pdf ."
+  echo "  rm-push-pdf /path/to/folder"
+  echo
+  echo "Environment:"
+  echo "  TABLET=remarkable"
+  exit 1
+}
+
+if [ "$#" -lt 1 ]; then
+  usage
+fi
+
+PDFS=()
+
+for arg in "$@"; do
+  if [ -d "$arg" ]; then
+    while IFS= read -r -d '' pdf; do
+      PDFS+=("$pdf")
+    done < <(find "$arg" -maxdepth 1 -type f -iname '*.pdf' -print0 | sort -z)
+  elif [ -f "$arg" ]; then
+    case "$arg" in
+    *.pdf | *.PDF)
+      PDFS+=("$arg")
+      ;;
+    *)
+      echo "skipping non-PDF file: $arg" >&2
+      ;;
+    esac
+  else
+    echo "warning: not found: $arg" >&2
+  fi
+done
+
+if [ "${#PDFS[@]}" -eq 0 ]; then
+  echo "error: no PDF files found" >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "error: python3 is required on your laptop" >&2
+  exit 1
+fi
+
+CONTROL_DIR="$(mktemp -d)"
+CONTROL_PATH="$CONTROL_DIR/ssh-control"
+WORKDIR="$(mktemp -d)"
+
+cleanup() {
+  ssh -S "$CONTROL_PATH" -O exit "$TABLET" >/dev/null 2>&1 || true
+  rm -rf "$CONTROL_DIR" "$WORKDIR"
+}
+trap cleanup EXIT
+
+ssh_cmd() {
+  ssh -S "$CONTROL_PATH" "$TABLET" "$@"
+}
+
+scp_cmd() {
+  scp -O -o ControlPath="$CONTROL_PATH" "$@"
+}
+
+json_escape() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+print(json.dumps(sys.argv[1])[1:-1])
+PY
+}
+
+make_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  else
+    python3 - <<'PY'
+import uuid
+print(uuid.uuid4())
+PY
+  fi
+}
+
+echo "Opening SSH connection to $TABLET..."
+echo "You should only need to enter the tablet root password once."
+
+ssh -M -S "$CONTROL_PATH" -fN "$TABLET"
+
+echo "Preparing tablet import directory..."
+ssh_cmd "rm -rf '$REMOTE_TMP' && mkdir -p '$REMOTE_TMP' '$XOCHITL_DIR'"
+
+echo
+echo "Importing ${#PDFS[@]} PDF(s)..."
+
+for PDF in "${PDFS[@]}"; do
+  BASENAME="$(basename "$PDF")"
+  VISIBLE_NAME="${BASENAME%.*}"
+  VISIBLE_NAME_JSON_ESCAPED="$(json_escape "$VISIBLE_NAME")"
+
+  UUID="$(make_uuid)"
+  NOW_MS="$(($(date +%s) * 1000))"
+
+  cp "$PDF" "$WORKDIR/$UUID.pdf"
+
+  cat >"$WORKDIR/$UUID.metadata" <<EOF
+{
+    "createdTime": "$NOW_MS",
+    "lastModified": "$NOW_MS",
+    "lastOpened": "0",
+    "lastOpenedPage": 0,
+    "metadatamodified": false,
+    "modified": false,
+    "parent": "",
+    "pinned": false,
+    "source": "",
+    "type": "DocumentType",
+    "visibleName": "$VISIBLE_NAME_JSON_ESCAPED"
+}
+EOF
+
+  cat >"$WORKDIR/$UUID.content" <<'EOF'
+{
+    "dummyDocument": false,
+    "extraMetadata": {},
+    "fileType": "pdf",
+    "fontName": "",
+    "lastOpenedPage": 0,
+    "lineHeight": -1,
+    "margins": 100,
+    "orientation": "portrait",
+    "pageCount": 1,
+    "textAlignment": "left",
+    "textScale": 1,
+    "transform": {
+        "m11": 1,
+        "m12": 0,
+        "m13": 0,
+        "m21": 0,
+        "m22": 1,
+        "m23": 0,
+        "m31": 0,
+        "m32": 0,
+        "m33": 1
+    }
+}
+EOF
+
+  echo "  $BASENAME -> $VISIBLE_NAME [$UUID]"
+
+  scp_cmd \
+    "$WORKDIR/$UUID.pdf" \
+    "$WORKDIR/$UUID.metadata" \
+    "$WORKDIR/$UUID.content" \
+    "$TABLET:$REMOTE_TMP/"
+
+  ssh_cmd "
+    mkdir -p '$XOCHITL_DIR/$UUID.thumbnails'
+    mv '$REMOTE_TMP/$UUID.pdf' '$XOCHITL_DIR/$UUID.pdf'
+    mv '$REMOTE_TMP/$UUID.metadata' '$XOCHITL_DIR/$UUID.metadata'
+    mv '$REMOTE_TMP/$UUID.content' '$XOCHITL_DIR/$UUID.content'
+  "
+
+  rm -f "$WORKDIR/$UUID.pdf" "$WORKDIR/$UUID.metadata" "$WORKDIR/$UUID.content"
+done
+
+echo
+echo "Syncing and restarting xochitl..."
+ssh_cmd "
+  sync
+  systemctl restart xochitl.service || systemctl restart xochitl || true
+"
+
+echo "Done."

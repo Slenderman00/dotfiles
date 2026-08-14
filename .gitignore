@@ -1,0 +1,10 @@
+*.key
+*.pem
+id_*
+!id_*.template
+known_hosts*
+authorized_keys
+*.nmconnection
+!*.nmconnection.template
+ssh_host_*
+.ssh/

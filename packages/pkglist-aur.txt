@@ -1,0 +1,10 @@
+creality-print
+lenovo-wwan-unlock
+lenovo-wwan-unlock-debug
+lpac-git-debug
+python-pkg_resources
+stremio-enhanced-bin
+yay
+yay-debug
+yuma123-git
+yuma123-git-debug

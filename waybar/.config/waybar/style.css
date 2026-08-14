@@ -1,93 +1,95 @@
 * {
-    /* `otf-font-awesome` is required to be installed for icons */
-    font-family: FontAwesome, Roboto, Helvetica, Arial, sans-serif;
+    font-family: "JetBrainsMono Nerd Font", "Font Awesome 6 Free", FontAwesome, Roboto, Helvetica, Arial, sans-serif;
     font-size: 13px;
+    border: none;
+    border-radius: 0;
+    min-height: 0;
 }
 
 window#waybar {
     background-color: transparent;
-    color: red;
-    
+    color: #ffffff;
 }
 
 window#waybar.hidden {
     opacity: 0.2;
 }
 
-/*
 window#waybar.empty {
     background-color: transparent;
 }
-window#waybar.solo {
-    background-color: #FFFFFF;
-}
-*/
-
-window#waybar.termite {
-    background-color: transparent;
-}
-
-window#waybar.chromium {
-    background-color: transparent;
-    border: none;
-}
 
 button {
-    /* Use box-shadow instead of border so the text isn't offset */
     box-shadow: inset 0 -3px transparent;
-    /* Avoid rounded borders under each button name */
+    background: transparent;
     border: none;
     border-radius: 0;
+    padding: 0;
+    margin: 0;
 }
 
-/* https://github.com/Alexays/Waybar/wiki/FAQ#the-workspace-buttons-have-a-strange-hover-effect */
 button:hover {
-    background: inherit;
+    background: rgba(255, 255, 255, 0.08);
     box-shadow: inset 0 -3px #ffffff;
+}
+
+/* Workspaces */
+
+#workspaces {
+    background: rgba(0, 0, 0, 0.85);
+    border-radius: 8px;
+    margin: 4px 4px;
+    padding: 0 4px;
 }
 
 #workspaces button {
-    padding: 0 5px;
+    padding: 0 8px;
+    margin: 0 2px;
     background-color: transparent;
-    color: #ffffff;
+    color: #d8dee9;
+    border-radius: 6px;
+    transition: background 0.15s ease, color 0.15s ease;
 }
 
 #workspaces button:hover {
-    background: rgba(0, 0, 0, 0.2);
+    background: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
+}
+
+#workspaces button.active {
+    background: #1f2937;
+    color: #88c0d0;
+    box-shadow: inset 0 -3px #88c0d0;
 }
 
 #workspaces button.focused {
-    background-color: #000000;
-    box-shadow: inset 0 -3px #ffffff;
+    background: #1f2937;
+    color: #88c0d0;
+    box-shadow: inset 0 -3px #88c0d0;
+}
+
+#workspaces button.visible {
+    background: #111827;
+    color: #ffffff;
 }
 
 #workspaces button.urgent {
-    background-color: #eb4d4b;
+    background: #eb4d4b;
+    color: #ffffff;
 }
 
-#window,
-#workspaces {
-    margin: 0 4px;
-}
+/* Shared module styling */
 
-/* If workspaces is the leftmost module, omit left margin */
-.modules-left > widget:first-child > #workspaces {
-    margin-left: 0;
-}
-
-/* If workspaces is the rightmost module, omit right margin */
-.modules-right > widget:last-child > #workspaces {
-    margin-right: 0;
-}
-
-#idle_inhibitor,
 #tray,
+#custom-wwan,
 #network,
 #pulseaudio,
 #temperature,
 #cpu,
 #memory,
-#clock,
+#backlight,
+#battery,
+#bluetooth,
 #custom-media,
 #custom-rss,
 #custom-pacman,
@@ -97,15 +99,173 @@ button:hover {
 #custom-gpu,
 #custom-wg,
 #keyboard-state {
-    background: #000000;
-    background-color: #000000;
-    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.85);
     color: #ffffff;
+    border-radius: 8px;
     padding: 0 10px;
-    margin: 0 0px;
+    margin: 4px 2px;
     min-width: 25px;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+/* Clock stands out as the centerpiece */
+
+#clock {
+    background: rgba(0, 0, 0, 0.85);
+    color: #ffffff;
+    border-radius: 8px;
+    padding: 0 14px;
+    margin: 4px 2px;
+    font-size: 14px;
+    letter-spacing: 0.5px;
+}
+
+/* State colors */
+
+#battery.discharging {
+    color: #ffffff;
+}
+
+#battery.charging,
+#battery.plugged {
+    color: #a3be8c;
+}
+
+#battery.warning {
+    color: #ebcb8b;
+}
+
+#battery.critical {
+    color: #bf616a;
+}
+
+#network.disconnected {
+    color: #ebcb8b;
+}
+
+#custom-wwan.wwan-connected,
+#custom-wwan.wwan-registered {
+    color: #ffffff;
+}
+
+#custom-wwan.wwan-searching,
+#custom-wwan.wwan-busy {
+    color: #ebcb8b;
+}
+
+#custom-wwan.wwan-disabled,
+#custom-wwan.wwan-none,
+#custom-wwan.wwan-unknown {
+    color: #4c566a;
+}
+
+#custom-wwan.wwan-failed {
+    color: #bf616a;
+}
+
+/* WWAN recovery progress - the dot shown while quectel-wwan-fix.sh runs.
+   red    starting / firmware reset (worst case)
+   orange working: rebinding, enabling, PCI remove+rescan
+   yellow enabled again, verifying the data plane
+   green  done, data verified
+   red    gave up
+   blue   pre-suspend teardown, or radio off on purpose (rfkill) */
+
+#custom-wwan.wwan-fix-start,
+#custom-wwan.wwan-fix-work,
+#custom-wwan.wwan-fix-warn,
+#custom-wwan.wwan-fix-ok,
+#custom-wwan.wwan-fix-fail,
+#custom-wwan.wwan-fix-idle {
+    background: rgba(0, 0, 0, 0.92);
+    font-weight: bold;
+}
+
+#custom-wwan.wwan-fix-start {
+    color: #bf616a;
+}
+
+#custom-wwan.wwan-fix-work {
+    color: #d08770;
+}
+
+#custom-wwan.wwan-fix-warn {
+    color: #ebcb8b;
+}
+
+#custom-wwan.wwan-fix-ok {
+    color: #a3be8c;
+}
+
+#custom-wwan.wwan-fix-fail {
+    color: #bf616a;
+}
+
+#custom-wwan.wwan-fix-idle {
+    color: #81a1c1;
+}
+
+/* Pulse only while it is actively trying to revive the modem, so a red dot
+   sitting there after a failed run does not keep blinking at you. */
+
+@keyframes wwan-fix-pulse {
+    to {
+        color: #eceff4;
+        background: rgba(191, 97, 106, 0.55);
+    }
+}
+
+#custom-wwan.wwan-fix-start {
+    animation-name: wwan-fix-pulse;
+    animation-duration: 1s;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite;
+    animation-direction: alternate;
+}
+
+#pulseaudio.muted {
+    color: #4c566a;
+}
+
+#bluetooth.off,
+#bluetooth.disabled {
+    color: #4c566a;
+}
+
+#temperature.critical {
+    color: #bf616a;
+}
+
+/* Tray */
+
+#tray {
+    padding: 0 8px;
+}
+
+#tray > .passive {
+    opacity: 0.6;
+}
+
+#tray > .needs-attention {
+    color: #ebcb8b;
+}
+
+/* Keyboard state */
+
+#keyboard-state > label {
+    padding: 0 4px;
 }
 
 #keyboard-state > label.locked {
-    background: rgba(0, 0, 0, 0.2);
+    color: #ebcb8b;
+}
+
+/* Edge spacing */
+
+.modules-left > widget:first-child > #workspaces {
+    margin-left: 0;
+}
+
+.modules-right > widget:last-child > * {
+    margin-right: 0;
 }

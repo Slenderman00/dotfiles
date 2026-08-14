@@ -1,0 +1,5 @@
+# Root port hosting the Quectel EM160R-GL (0000:08:00.0) wakes the system
+# from suspend every ~90s via ACPI PME (ACPI node RP07). Disable wakeup on
+# the root port instead of forcing the modem to stay in D0 permanently
+# (previous approach broke suspend and tanked WiFi throughput/RF coex).
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:1c.6", ATTR{power/wakeup}="disabled"

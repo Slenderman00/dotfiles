@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# uki-rollback - keep a bootable copy of the previous UKI on the ESP.
+#
+# Unified kernel images are self-contained (kernel + initramfs + microcode +
+# cmdline), so a stale copy of one is a complete, bootable fallback that
+# systemd-boot picks up automatically from the ESP's EFI/Linux directory.
+# Snapshotting the current UKI *before* pacman rebuilds it means a bad
+# intel-ucode / kernel / initramfs update always leaves a working menu entry.
+
+set -uo pipefail
+
+ESP_DIR=${UKI_ROLLBACK_DIR:-/boot/EFI/Linux}
+read -ra KERNELS <<< "${UKI_ROLLBACK_KERNELS:-arch-linux-lts}"
+SUFFIX=${UKI_ROLLBACK_SUFFIX:--rollback.efi}
+HOLD_FILE=$ESP_DIR/.uki-rollback-hold
+SLACK=$((32 * 1024 * 1024))   # free space to leave on the ESP
+
+msg()  { printf '  %s\n' "$*"; }
+warn() { printf '  warning: %s\n' "$*" >&2; }
+
+# Version string out of the UKI's .osrel section (plain text inside the PE).
+uki_version() {
+    local v
+    v=$(grep -a -m1 -o 'VERSION_ID=[^[:cntrl:]"]*' "$1" 2>/dev/null) || return 0
+    printf '%s' "${v#VERSION_ID=}"
+}
+
+boot_epoch() {
+    local up
+    read -r up _ < /proc/uptime
+    printf '%s' "$(( $(date +%s) - ${up%.*} ))"
+}
+
+stamp() { date -d "@$(stat -c %Y "$1")" '+%Y-%m-%d %H:%M'; }
+
+snapshot() {
+    local force=${1:-}
+    local booted src dst avail need
+
+    if [[ -e $HOLD_FILE && -z $force ]]; then
+        msg "hold file present ($HOLD_FILE) - rollback copies left untouched"
+        return 0
+    fi
+    if [[ ! -d $ESP_DIR ]]; then
+        warn "$ESP_DIR does not exist - nothing to do"
+        return 0
+    fi
+
+    booted=$(boot_epoch)
+
+    for base in "${KERNELS[@]}"; do
+        src=$ESP_DIR/$base.efi
+        dst=$ESP_DIR/$base$SUFFIX
+
+        if [[ ! -f $src ]]; then
+            warn "$src not found - skipping"
+            continue
+        fi
+
+        if [[ -f $dst ]] && cmp -s "$src" "$dst"; then
+            msg "$base: rollback already matches current UKI ($(uki_version "$dst"))"
+            continue
+        fi
+
+        # Only promote a UKI that this machine has actually booted with since it
+        # was written. If it was built during the current boot session it is
+        # unproven, so keep the older - known bootable - rollback instead.
+        if [[ -f $dst && -z $force ]] && (( $(stat -c %Y "$src") > booted )); then
+            msg "$base: current UKI is unproven (built this boot session);" \
+                "keeping rollback $(uki_version "$dst") from $(stamp "$dst")"
+            continue
+        fi
+
+        need=$(stat -c %s "$src")
+        avail=$(df -P --block-size=1 "$ESP_DIR" | awk 'NR==2 {print $4}')
+        [[ -f $dst ]] && avail=$((avail + $(stat -c %s "$dst")))
+        if (( avail < need + SLACK )); then
+            warn "$base: not enough space on $ESP_DIR ($(( avail / 1024 / 1024 ))M free," \
+                 "need $(( (need + SLACK) / 1024 / 1024 ))M) - rollback NOT updated"
+            continue
+        fi
+
+        if ! cp --preserve=timestamps "$src" "$dst.tmp"; then
+            warn "$base: copy failed - rollback NOT updated"
+            rm -f "$dst.tmp"
+            continue
+        fi
+        if ! cmp -s "$src" "$dst.tmp"; then
+            warn "$base: copy verification failed - rollback NOT updated"
+            rm -f "$dst.tmp"
+            continue
+        fi
+        sync -f "$dst.tmp" 2>/dev/null || sync
+        if ! mv -f "$dst.tmp" "$dst"; then
+            warn "$base: could not replace $dst - rollback NOT updated"
+            rm -f "$dst.tmp"
+            continue
+        fi
+        sync
+        msg "$base: rollback now holds $(uki_version "$dst") -> ${dst##*/}"
+    done
+    return 0
+}
+
+status() {
+    printf 'ESP directory: %s\n' "$ESP_DIR"
+    [[ -e $HOLD_FILE ]] && printf 'HOLD active: %s (snapshots disabled)\n' "$HOLD_FILE"
+    printf 'Running kernel: %s\n\n' "$(uname -r)"
+    for base in "${KERNELS[@]}"; do
+        printf '%s\n' "$base"
+        for f in "$ESP_DIR/$base.efi" "$ESP_DIR/$base$SUFFIX"; do
+            if [[ -f $f ]]; then
+                printf '  %-34s %-22s %s  %sM\n' "${f##*/}" "$(uki_version "$f")" \
+                    "$(stamp "$f")" "$(( $(stat -c %s "$f") / 1024 / 1024 ))"
+            else
+                printf '  %-34s (missing)\n' "${f##*/}"
+            fi
+        done
+    done
+}
+
+usage() {
+    cat <<'USAGE'
+Usage: uki-rollback <command>
+
+  snapshot        copy each current UKI over its rollback copy, unless the
+                  current one has not survived a reboot yet (pacman hook)
+  snapshot -f     snapshot unconditionally, ignoring the hold file
+  status          show current and rollback UKIs with versions and dates
+  hold            freeze rollback copies (use while recovering from a bad boot)
+  unhold          resume normal snapshotting
+
+Env: UKI_ROLLBACK_DIR, UKI_ROLLBACK_KERNELS (space separated), UKI_ROLLBACK_SUFFIX
+USAGE
+}
+
+case ${1:-status} in
+    snapshot) snapshot "${2:-}" ;;
+    status)   status ;;
+    hold)     touch "$HOLD_FILE" && msg "rollback copies frozen" ;;
+    unhold)   rm -f "$HOLD_FILE" && msg "rollback copies unfrozen" ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

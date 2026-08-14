@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover wedged Quectel WWAN modem (PCI MHI) on boot
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/quectel-wwan-fix.sh boot
+
+[Install]
+WantedBy=multi-user.target

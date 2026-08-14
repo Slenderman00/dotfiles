@@ -1,0 +1,13 @@
+#!/bin/bash
+# NM device name is wwan0mbim0; the kernel interface is wwan0
+[[ "$1" == "wwan0mbim0" && "$2" == "up" ]] || exit 0
+
+# NM provides IP4_GATEWAY in the environment
+GW="${IP4_GATEWAY}"
+[[ -n "$GW" ]] || exit 1
+
+# Add subnet route (needed because the address is assigned with noprefixroute)
+IP4="${IP4_ADDRESS_0%% *}"   # e.g. "100.73.240.14/30"
+[[ -n "$IP4" ]] && ip route replace "${IP4%/*}/30" dev wwan0 proto static 2>/dev/null
+
+ip route replace default via "$GW" dev wwan0 metric 700

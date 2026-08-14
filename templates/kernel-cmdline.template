@@ -1,0 +1,4 @@
+# /etc/kernel/cmdline - baked into every UKI by mkinitcpio.
+# Fill in the root partition of the target machine:
+#   blkid -s PARTUUID -o value /dev/nvme0n1p2
+root=PARTUUID=%%ROOT_PARTUUID%% zswap.enabled=0 rootflags=subvol=@ rw rootfstype=btrfs

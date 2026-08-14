@@ -1,0 +1,32 @@
+# Target: /etc/NetworkManager/system-connections/<name>.nmconnection
+#         (chmod 600, root:root)
+#
+# Reconstructed from the connection's shape rather than copied - verify
+# against `nmcli connection show <name>` before relying on it. Easier still:
+# create it with `nmcli connection add type gsm ...` and use this as a
+# checklist of the fields that matter.
+#
+# The interface-name matters: the MBIM control device is wwan0mbim0, which is
+# what manual/etc/NetworkManager/dispatcher.d/99-wwan-fix-route matches on.
+
+[connection]
+id=%%CONNECTION_NAME%%
+type=gsm
+interface-name=wwan0mbim0
+autoconnect=true
+
+[gsm]
+apn=%%APN%%
+# username=%%APN_USER%%
+# password=%%APN_PASSWORD%%
+# pin=%%SIM_PIN%%
+
+[ipv4]
+method=auto
+# The address is handed out with noprefixroute; the dispatcher script adds
+# the /30 subnet route and the default route at metric 700.
+may-fail=false
+
+[ipv6]
+method=auto
+may-fail=true

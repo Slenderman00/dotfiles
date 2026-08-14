@@ -1,0 +1,46 @@
+# Target: ~/.ssh/config
+#
+# The `remarkable` alias is required by bin/.local/bin/rm-push-pdf.
+
+Host %%UNI_LOGIN_ALIAS%%
+  Hostname %%UNI_LOGIN_HOST%%
+  Port 22
+  User %%UNI_USER%%
+  IdentityFile ~/.ssh/id_ed25519
+  Forwardx11 yes
+  Forwardx11trusted yes
+  compression yes
+
+Host %%UNI_INNER_ALIAS%%
+  Hostname %%UNI_INNER_HOST%%
+  Port 22
+  User %%UNI_USER%%
+  IdentityFile ~/.ssh/id_ed25519
+  Forwardx11 yes
+  Forwardx11trusted yes
+  compression yes
+  ProxyJump %%UNI_LOGIN_ALIAS%%
+
+# Homelab reached through the VPS; the LocalForwards expose internal
+# web UIs on localhost.
+Host lab
+  LogLevel QUIET
+  HostName %%VPS_HOST%%
+  Port %%LAB_SSH_PORT%%
+  User %%LAB_USER%%
+  LocalForward 8081 %%INTERNAL_HOST_A%%:80
+  LocalForward 8080 %%INTERNAL_HOST_B%%:80
+  LocalForward 3000 localhost:3000
+
+# reMarkable tablet, reached via the same VPS (tablet keeps its own
+# reverse tunnel open). Used by rm-push-pdf.
+Host remarkable
+  HostName %%VPS_HOST%%
+  User root
+  Port %%REMARKABLE_PORT%%
+  StrictHostKeyChecking accept-new
+
+Host lo
+  Hostname %%LO_HOST%%
+  User root
+  Port 22

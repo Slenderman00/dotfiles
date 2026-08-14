@@ -1,0 +1,35 @@
+# Snapshot the current UKI(s) before anything that would regenerate them.
+# Triggers mirror /usr/share/libalpm/hooks/90-mkinitcpio-install.hook, which is
+# what actually rebuilds the UKIs (PostTransaction) - including on intel-ucode
+# updates, via usr/lib/firmware/*.
+
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/initcpio/*
+Target = usr/lib/firmware/*
+Target = usr/lib/modules/*/extramodules/
+Target = usr/src/*/dkms.conf
+Target = usr/lib/systemd/systemd
+Target = usr/bin/cryptsetup
+Target = usr/bin/lvm
+
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = mkinitcpio
+Target = mkinitcpio-git
+
+[Action]
+Description = Snapshotting current UKIs for rollback...
+When = PreTransaction
+Exec = /usr/local/bin/uki-rollback snapshot

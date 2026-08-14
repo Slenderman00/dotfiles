@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="i2c", KERNEL=="i2c-SNSL0028:00", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"

@@ -1,0 +1,73 @@
+diff --git a/src/mm-modem-helpers-qmi.c b/src/mm-modem-helpers-qmi.c
+index 9fc10cdd..2630ac91 100644
+--- a/src/mm-modem-helpers-qmi.c
++++ b/src/mm-modem-helpers-qmi.c
+@@ -27,6 +27,13 @@
+ #include "mm-flags-types.h"
+ #include "mm-log-object.h"
+ 
++/* QMI_WDS_PDP_TYPE_NON_IP (value 4) was added to libqmi after the 1.38.0
++ * release. Define it here as a fallback so the source builds against older
++ * installed libqmi. */
++#ifndef QMI_WDS_PDP_TYPE_NON_IP
++# define QMI_WDS_PDP_TYPE_NON_IP 4
++#endif
++
+ /*****************************************************************************/
+ 
+ MMModemCapability
+diff --git a/src/mm-port-qmi.c b/src/mm-port-qmi.c
+index d4c4d64d..e85ceb65 100644
+--- a/src/mm-port-qmi.c
++++ b/src/mm-port-qmi.c
+@@ -20,6 +20,13 @@
+ 
+ #include <libqmi-glib.h>
+ 
++/* QMI_DATA_ENDPOINT_TYPE_ETHERNET (value 0x06) was added to libqmi after the
++ * 1.38.0 release. Define it here as a fallback so the source builds against
++ * older installed libqmi. */
++#ifndef QMI_DATA_ENDPOINT_TYPE_ETHERNET
++# define QMI_DATA_ENDPOINT_TYPE_ETHERNET ((QmiDataEndpointType) 0x06)
++#endif
++
+ #include <ModemManager.h>
+ #include <mm-errors-types.h>
+ 
+diff --git a/src/mm-shared-qmi.c b/src/mm-shared-qmi.c
+index d93698a6..4cd9e292 100644
+--- a/src/mm-shared-qmi.c
++++ b/src/mm-shared-qmi.c
+@@ -3377,11 +3377,9 @@ uim_get_slot_status_ready (QmiClientUim *client,
+         g_array_unref (priv->slots_status);
+     priv->slots_status = g_array_ref (physical_slots);
+ 
+-    /* It's fine if we don't have EID information, but it should be well-formed if present. If it's malformed,
+-     * there is probably a modem firmware bug. */
+-    if (qmi_message_uim_get_slot_status_output_get_physical_slot_information (output, &ext_information, NULL) &&
+-        qmi_message_uim_get_slot_status_output_get_slot_eid (output, &slot_eids, NULL) &&
+-        (ext_information->len != physical_slots->len || slot_eids->len != physical_slots->len)) {
++    /* Physical slot information must be well-formed if present. */
++    qmi_message_uim_get_slot_status_output_get_physical_slot_information (output, &ext_information, NULL);
++    if (ext_information && ext_information->len != physical_slots->len) {
+         g_task_return_new_error (task,
+                                  MM_CORE_ERROR,
+                                  MM_CORE_ERROR_FAILED,
+@@ -3390,6 +3388,17 @@ uim_get_slot_status_ready (QmiClientUim *client,
+         return;
+     }
+ 
++    /* EID information is optional. Some modems (e.g. Quectel EM160R-GL) return
++     * a Slot EID TLV where the parser leaves bytes unread, resulting in a count
++     * mismatch. Treat that as missing EID rather than a hard failure so the QMI
++     * path can still succeed without EID data. */
++    qmi_message_uim_get_slot_status_output_get_slot_eid (output, &slot_eids, NULL);
++    if (slot_eids && slot_eids->len != physical_slots->len) {
++        mm_obj_warn (self, "Slot EID count (%u) doesn't match physical slot count (%u); ignoring EID information",
++                     slot_eids->len, physical_slots->len);
++        slot_eids = NULL;
++    }
++
+     ctx->sim_slots = g_ptr_array_new_full (physical_slots->len, (GDestroyNotify) sim_slot_free);
+ 
+     for (i = 0; i < physical_slots->len; i++) {

@@ -1,0 +1,38 @@
+# Reverse SSH tunnel from this laptop to a VPS, so the laptop stays reachable
+# behind NAT/CGNAT (which the WWAN carrier always is).
+#
+# Target: /etc/systemd/system/vps-laptop-tunnel.service
+#
+# Install:
+#   sed -e 's|%%TUNNEL_HOST%%|ssh.example.net|' \
+#       -e 's|%%TUNNEL_USER%%|tunnel|' \
+#       -e 's|%%REMOTE_PORT%%|2222|' \
+#       -e 's|%%LOCAL_USER%%|'"$USER"'|' \
+#       vps-laptop-tunnel.service.template \
+#     | sudo tee /etc/systemd/system/vps-laptop-tunnel.service
+#   sudo systemctl enable --now vps-laptop-tunnel.service
+#
+# The VPS side needs `GatewayPorts no` (the default); a login shell of
+# /usr/bin/nologin for %%TUNNEL_USER%% is fine, since the tunnel uses -N.
+# Requires: autossh
+
+[Unit]
+Description=Reverse SSH tunnel from laptop to VPS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=%%LOCAL_USER%%
+ExecStart=/usr/bin/autossh -M 0 -N \
+  -i /home/%%LOCAL_USER%%/.ssh/%%TUNNEL_KEY%% \
+  -o ServerAliveInterval=30 \
+  -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes \
+  -R %%REMOTE_PORT%%:localhost:22 \
+  %%TUNNEL_USER%%@%%TUNNEL_HOST%%
+
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
