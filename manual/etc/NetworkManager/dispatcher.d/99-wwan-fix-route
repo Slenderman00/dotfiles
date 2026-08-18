@@ -1,13 +1,35 @@
 #!/bin/bash
-# NM device name is wwan0mbim0; the kernel interface is wwan0
+# NM device name is wwan0mbim0; the kernel interface is wwan0.
+# The address arrives with noprefixroute, so the on-link subnet route and the
+# default route have to be (re)asserted here when the device comes up.
 [[ "$1" == "wwan0mbim0" && "$2" == "up" ]] || exit 0
 
-# NM provides IP4_GATEWAY in the environment
+# NM provides these in the environment
 GW="${IP4_GATEWAY}"
 [[ -n "$GW" ]] || exit 1
 
-# Add subnet route (needed because the address is assigned with noprefixroute)
-IP4="${IP4_ADDRESS_0%% *}"   # e.g. "100.73.240.14/30"
-[[ -n "$IP4" ]] && ip route replace "${IP4%/*}/30" dev wwan0 proto static 2>/dev/null
+IP4="${IP4_ADDRESS_0%% *}"   # e.g. "100.117.177.35/29"
 
-ip route replace default via "$GW" dev wwan0 metric 700
+# Derive the network address from the lease. Do NOT hardcode the prefix: the
+# carrier hands out /29 as readily as /30, and a wrong prefix here just made
+# `ip route replace` fail silently into 2>/dev/null (2026-08-18).
+net_addr() {
+    local ip=${1%/*} len=${1#*/} o1 o2 o3 o4 int mask
+    [[ $len =~ ^[0-9]+$ ]] && ((len <= 32)) || return 1
+    IFS=. read -r o1 o2 o3 o4 <<< "$ip"
+    int=$(((o1 << 24) | (o2 << 16) | (o3 << 8) | o4))
+    mask=$(((0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF))
+    int=$((int & mask))
+    printf '%d.%d.%d.%d/%d\n' $((int >> 24 & 255)) $((int >> 16 & 255)) \
+        $((int >> 8 & 255)) $((int & 255)) "$len"
+}
+
+if [[ -n "$IP4" && "$IP4" == */* ]]; then
+    if SUBNET=$(net_addr "$IP4"); then
+        ip route replace "$SUBNET" dev wwan0 proto static ||
+            logger -t 99-wwan-fix-route "failed to add subnet route $SUBNET"
+    fi
+fi
+
+ip route replace default via "$GW" dev wwan0 metric 700 ||
+    logger -t 99-wwan-fix-route "failed to add default route via $GW"

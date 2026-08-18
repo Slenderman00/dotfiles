@@ -1,188 +1,184 @@
 #!/bin/sh
-# Recover the Quectel EM160R-GL (mhi_pci_generic, PCI 0000:08:00.0) after
-# suspend/resume and cold boot.
+# Keep the Quectel EM160R-GL (mhi_pci_generic, PCI 0000:08:00.0) alive across
+# suspend/resume and cold boot on the X1 Carbon Gen 12.
 #
-# History: this used to gracefully disconnect via ModemManager and force a
-# full PCI remove before suspend, then rescan after. In practice, yanking
-# the PCI device pre-suspend (even after mmcli --disable) corrupts the
-# modem firmware into a state where QMI refuses to re-enable
-# ("QMI protocol error (47): UnknownError") until a hard power cycle -
-# worse than the problem it was solving. So this script never touches the
-# PCI device pre-suspend.
+# The blow-by-blow history of what was tried and what it broke now lives in
+# dotfiles/docs/wwan.md. What survives here is the short list of invariants -
+# every one of them cost a wedged modem to learn. Do not re-litigate them.
 #
-# 2026-07-21: root cause of the actual "keeps waking/won't sleep" loop
-# found. It's not a wake-source issue (disabling wakeup on the root port
-# in 99-disable-em160-rp-wakeup.rules doesn't touch this). At the moment
-# suspend is requested, NetworkManager's GSM connection is often still
-# mid-activation ("prepare"/"deactivating"). ModemManager's own sleep
-# monitor drops its inhibitor as soon as it *attempts* a disconnect,
-# without confirming it actually completed (seen in logs: "failed to
-# disconnect modem: ... Object does not exist" immediately followed by
-# "ready to sleep; dropping inhibitor"). That leaves the MHI channel
-# mid-transaction when the kernel freezes tasks, so mhi_pci_suspend()
-# returns -EBUSY, the whole suspend transition aborts, and the box never
-# actually sleeps - it just spins entry/exit every ~30s (684 times over
-# 21h on 2026-07-19/20).
+# I1 (2026-07-19) Never remove the PCI device before suspend. Yanking it
+#    pre-suspend, even after `mmcli --disable`, corrupts the firmware into
+#    "QMI protocol error (47): UnknownError" until a hard power cycle.
 #
-# First attempt at a fix had pre) call `nmcli device disconnect` itself.
-# That was wrong: ModemManager is *already* issuing its own disconnect at
-# the same moment, and firing a second independent disconnect at the same
-# MBIM channel raced it, which kept the modem from reaching M3 cleanly and
-# wedged it hard enough on the next resume that even remove+rescan
-# couldn't bring it back (needed a reboot). Do NOT call nmcli/mmcli
-# disconnect from here again. pre) only *waits* for MM's own in-flight
-# teardown to land, without adding a second one.
+# I2 (2026-07-21) Never issue our own disconnect. ModemManager drops its sleep
+#    inhibitor as soon as it *attempts* a disconnect; firing a second one at
+#    the same MBIM channel races it and wedges the modem hard enough to need a
+#    reboot. The pre hook only ever waits.
 #
-# Invoked two ways:
-#  - As a systemd-sleep hook (symlinked into
-#    /usr/lib/systemd/system-sleep/), called automatically with
-#    $1=pre|post around suspend/hibernate.
-#  - As wwan-modem-fix.service's ExecStart at boot, called with $1=boot.
-#    (Boot-only: do NOT wire this into suspend/hibernate/hybrid-sleep
-#    target.wants - the unhealthy branch below does a live PCI remove,
-#    which must never run mid-suspend.)
+# I3 (2026-07-30) Unbind the driver before suspend, rebind after. mhi_pci_
+#    suspend() returns -EBUSY from something below ModemManager's visibility
+#    (no amount of waiting for MM/NM to go idle fixes it), which aborts the
+#    whole suspend transition - 684 entry/exit cycles in 21h on 2026-07-19/20.
+#    Unbinding means the kernel never calls the suspend hook at all. This is
+#    NOT I1: the device stays on the bus, there is no re-enumeration.
 #
-# 2026-07-21 (2nd finding, same day): is_healthy only checks that the
-# wwan0 sysfs node exists, which happens as soon as the MHI channels come
-# up - before the Quectel firmware is actually ready to answer QMI. After
-# a remove+rescan, ModemManager races in immediately, tries to enable the
-# modem too early, and gets "QMI protocol error (47): UnknownError" on
-# the operating-mode-set. MM does not retry on its own, so the modem is
-# left sitting in state=disabled/power-state=off indefinitely - "healthy"
-# sysfs-wise but dead to ModemManager/NetworkManager. mmcli -e and
-# mmcli --reset both fail with the same error 47 once it's wedged like
-# this; only a fresh remove+rescan clears it. So healthiness now also
-# requires MM to get the modem past "disabled" within a grace window;
-# if it doesn't, escalate to remove+rescan same as the sysfs-not-healthy
-# case.
+# I4 (2026-07-31) Never rebind before the PCIe link has retrained. A probe on
+#    a dead link reads 0xffffffff, fails MMIO setup, and drops the modem into
+#    EDL/bootloader. wait_pci_config_ready() gates the rebind.
 #
-# 2026-07-30: since the 2026-07-25 upgrade (kernel 7.1.4 + NetworkManager
-# 1.56.1 -> 1.58.0), wait_mm_enabled has been timing out on nearly every
-# boot/resume, tripping the "still not enabled" escalation to remove+rescan
-# constantly - which itself often then fails too (see boot log 07-26
-# onward). Turns out the modem was never actually wedged: `mmcli -m any -e`
-# brings it straight to registered/home/attached every time, instantly.
-# What changed is that NetworkManager stopped proactively calling that
-# enable itself once MM reports 'disabled' - nothing NM-side ever nudges
-# it anymore, so wait_mm_enabled just sits there watching nothing happen.
-# (NM still won't pick up the resulting connection afterwards either - that
-# half needs a NetworkManager restart, which looks like an NM-side bug
-# outside what this script can fix - but getting MM itself out of
-# 'disabled' is real progress and is cheap/safe to try before reaching for
-# remove+rescan.)
-# ensure_enabled() below tries a direct `mmcli -e` first; only if that
-# genuinely fails do callers fall through to the disruptive remove+rescan
-# path.
+# I5 (2026-07-21, 2026-08-06) /sys/class/wwan/wwan0 existing does not mean the
+#    modem works, and neither does MM saying "connected": the QMI/MBIM control
+#    plane can report registered+connected while the PDN data session is dead
+#    (100% loss to the modem's own gateway). Only a real packet test proves it,
+#    and only `mmcli --reset` clears that particular wedge.
 #
-# Important: 'disabled' also means exactly what it says when you've
-# rfkill-blocked WWAN yourself (airplane mode, power saving, whatever).
-# wwan_radio_blocked() checks that first and, if soft-blocked, skips
-# recovery entirely - this script must never force the modem back on
-# against an intentional rfkill block, and must never remove+rescan a
-# device you deliberately turned off.
+# I6 (2026-08-18) NetworkManager owns the connection; this script does not.
+#    Its job is to hand NM a working device and then get out of the way. The
+#    goal state is "NM reports $NMDEV activated", not "MM left disabled" - the
+#    old script could not reach its own success criterion because nothing in
+#    it ever asked NM to connect.
 #
-# 2026-07-30 (2nd change, same day): the pre) wait was still letting
-# mhi_pci_suspend() see an in-flight MHI transaction and return -EBUSY,
-# aborting suspend entirely - confirmed live (08:20 suspend attempt,
-# same failure signature as the original 07-19/07-20 bug, and the
-# NetworkManager 1.58.0 upgrade probably makes MM's own teardown timing
-# less predictable than when this was first tuned). NM's nm_state going
-# idle/disconnected is not proof the modem's own bearer teardown - and the
-# MHI ring under it - has actually finished; it can flip before that's
-# true. wait_mm_idle polls ModemManager's own state directly as a second,
-# closer-to-the-transport check. Still *only* waits/polls - see the
-# 2026-07-21 lesson above on why this must never fire its own disconnect.
+# I7 (2026-08-18) "disabled" is the *correct* modem state when WWAN is switched
+#    off, and NM's switch is not the kernel's. `nmcli radio wwan off` persists
+#    in /var/lib/NetworkManager/NetworkManager.state across reboots while the
+#    kernel rfkill switch reads unblocked, so an rfkill-only check sees "on"
+#    when NM has WWAN off. That is what happened from 2026-08-10 16:05 (uid
+#    1000 turned WWAN off) onward: this script enabled the modem, NM put it
+#    straight back to low power, the data-plane check could never pass, and
+#    every single resume escalated into remove+rescan storms and firmware
+#    resets against a radio that was off on purpose. Check NM's switch first.
 #
-# 2026-07-30 (3rd change, same day): wait_mm_idle didn't help either -
-# confirmed live that mhi_pci_suspend() still returns -EBUSY even with the
-# modem fully `mmcli -d` disabled (state=disabled) before suspend, failing
-# in under a second, same as always. So the busy condition has nothing to
-# do with ModemManager/NetworkManager state at all - waiting on either was
-# always solving the wrong layer. It's something below MM's visibility
-# (likely periodic radio/signal-quality polling or GNSS traffic keeping
-# the MHI channel active) that only the kernel side can see.
-# No module parameter exists to disable mhi_pci_generic's suspend hook
-# (checked `modinfo mhi_pci_generic` - no parm: entries), and PCI wakeup
-# is already disabled on this device (power/wakeup: disabled), so it's
-# not a wake-source race either.
-# The only thing that actually worked, tested live: unbinding the
-# mhi-pci-generic driver from the PCI device before suspend, so the
-# kernel never calls mhi_pci_suspend() at all, then rebinding after
-# resume (which re-probes the device fresh, same codepath as boot/
-# remove+rescan, so ensure_enabled's existing recovery handles it).
-# This is NOT the same as the PCI *remove* the 2026-07-19 header history
-# warns off - remove tears the device off the bus and forces full
-# re-enumeration, which is what corrupted the firmware before; unbind
-# only detaches the driver while the device stays present on the bus, no
-# re-enumeration. But it's only been verified once, with the modem idle/
-# disabled beforehand - not under an active data session - so the
-# existing wait_idle/wait_mm_idle settle sequence stays in front of the
-# unbind as extra insurance, not removed.
+# I8 (2026-08-18) One recovery at a time, and never across a suspend. The old
+#    transient unit was named with $$, so a recovery that outlived its resume
+#    kept doing remove+rescan while the *next* resume's recovery ran against
+#    the same device (seen 2026-08-14 13:41 -> 14:07). Fixed unit name; the pre
+#    hook stops it.
 #
-# 2026-07-31: the unbind/rebind trick fixed the suspend-time -EBUSY, but
-# introduced a new post-resume failure: bind_driver() in post) fired
-# immediately, before the PCIe link had actually retrained after resume.
-# The probe's first MMIO read landed on a link that wasn't there yet -
-# "CHDB offset: 0xffffffff is out of range" / "Error configuring MMIO
-# registers" / "MHI did not enter READY state" - which cascades into the
-# modem dropping to EDL/bootloader (qcom-sdx24 identity, tries to push
-# prog_firehose_sdx24.mbn) and needing a full remove+rescan to recover.
-# wait_pci_config_ready() polls the device's own config space (present
-# even while unbound, independent of the driver) until it answers with a
-# real vendor:device ID instead of all-ones, so bind_driver() only runs
-# once the link is actually back.
+# I9 (2026-08-18) Destructive recovery is rate-limited. remove+rescan and
+#    firmware reset are last resorts, not a retry loop. If one just happened
+#    and did not help, doing it again on the next event does not help either -
+#    it only thrashes the device. Back off and say so.
 #
-# 2026-08-06: found a failure mode none of the above catches. A resume at
-# 08:33 hit the remove+rescan escalation and it genuinely failed ("modem
-# still not enabled after resume + remove+rescan retry", script exited 1,
-# gave up). A later full reboot then brought the modem's control plane
-# back looking perfectly healthy - registered home, strong signal (-59
-# dBm RSSI), MM state connected - and both is_healthy and ensure_enabled
-# agreed. But zero data actually passed: 100% ping loss even to the
-# modem's own point-to-point gateway, TCP connects timed out. A plain
-# bearer cycle (nmcli down/up, same mechanism ensure_enabled/recover_cycle
-# use) got a fresh IP and still didn't fix it. Only `mmcli --reset` - a
-# full QMI/MBIM firmware reset, not just an NM/MM reconnect - cleared it;
-# the modem re-enumerated under a new ModemManager index (modem0 ->
-# modem1) and passed real traffic within seconds.
-# Root cause: is_healthy/ensure_enabled only ever checked that MM's state
-# left "disabled" - they have no way to see that the QMI/MBIM control
-# plane can report registered/connected while the underlying PDN data
-# session is still dead. data_plane_ok() closes that gap with a real
-# packet test; reset_modem() is the escalation once ensure_enabled or
-# recover_cycle report success but data_plane_ok still fails. Since
-# ModemManager re-enumerates the modem index on reset, everything here
-# already goes through `mmcli -m any`, so no index caching to worry about.
-#
-# 2026-08-06 (2nd finding, same day): journal history (Aug 2-6) shows the
-# error-47 wedge from the 2026-07-21 note above is *common* - roughly half
-# of all resumes trip the "not enabled" escalation - and recover_cycle's
-# single remove+rescan attempt only actually clears it on about half of
-# those (8 of the last 13 escalations in the logs just gave up with "still
-# not enabled after resume + remove+rescan retry" and exited 1, leaving
-# the modem dead until the next lucky suspend/resume cycle or a manual
-# fix). There's nothing wrong with remove+rescan as the mechanism - the
-# 2026-07-21 note already established it's the only thing that clears
-# error 47 - it just isn't reliable enough as a single shot, probably
-# because the freshly-rescanned firmware doesn't always finish its own
-# boot/attach in time for the first ensure_enabled attempt right after.
-# recover_cycle_retrying() below retries the whole remove+rescan+enable
-# cycle with backoff instead of giving up after one attempt, so the modem
-# doesn't need a human to notice and re-run this by hand.
+# Invoked three ways:
+#   pre|post   systemd-sleep hook, via the symlink in
+#              /usr/lib/systemd/system-sleep/quectel-wwan-suspend.sh
+#   boot       wwan-modem-fix.service at startup
+#   recover    the transient unit started by post (never called directly by
+#              systemd-sleep - see recover_in_background)
+#   check      one-screen diagnosis, for humans
+
 DEV=0000:08:00.0
 DRIVER=mhi-pci-generic
-NMDEV=wwan0mbim0
+NMDEV=wwan0mbim0          # NM's device name (the MBIM control port)
+KDEV=wwan0                # the kernel network interface underneath it
 TAG=quectel-wwan-fix
+RECOVER_UNIT=quectel-wwan-recover
+STAMP=/run/quectel-wwan-fix.hard-recovery
+HARD_COOLDOWN=900         # seconds between destructive recoveries (I9)
+PING_TARGET=1.1.1.1       # anycast, not carrier- or DNS-dependent
 
 log() { logger -t "$TAG" "$1"; }
+
+# --- state queries ----------------------------------------------------------
 
 is_healthy() { [ -e /sys/class/wwan/wwan0 ]; }
 
 is_bound() { [ -e "/sys/bus/pci/devices/$DEV/driver" ]; }
 
-# Detach the driver so the kernel never calls mhi_pci_suspend() - see the
-# 2026-07-30 (3rd change) header note for why this, and not remove, is
-# the one that actually fixed suspend.
+mm_state() {
+    timeout 5 mmcli -m any --output-keyvalue 2>/dev/null |
+        grep '^modem\.generic\.state ' | awk -F': ' '{print $2}'
+}
+
+nm_state() {
+    timeout 5 nmcli -g GENERAL.STATE device show "$NMDEV" 2>/dev/null | cut -d' ' -f1
+}
+
+nm_connected() { [ "$(nm_state)" = "100" ]; }
+
+nm_idle() {
+    case "$(nm_state)" in
+        ""|20|30) return 0 ;;   # gone, unavailable, or disconnected
+        *) return 1 ;;
+    esac
+}
+
+mm_idle() {
+    case "$(mm_state)" in
+        connected|connecting|disconnecting) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# I7: NM's WWAN switch is the authority on whether the radio is meant to be on.
+# It is persisted separately from kernel rfkill and survives reboots. If NM is
+# not answering we deliberately fall through to "not off on purpose", so a dead
+# NM never silently disables recovery.
+nm_wwan_enabled() {
+    local sw
+    sw=$(timeout 5 nmcli -t -f WWAN radio 2>/dev/null)
+    [ -z "$sw" ] && return 0
+    [ "$sw" = "enabled" ]
+}
+
+rfkill_blocked() { rfkill list wwan 2>/dev/null | grep -q 'Soft blocked: yes'; }
+
+# Sets OFF_REASON for the caller's log line.
+wwan_off_on_purpose() {
+    if rfkill_blocked; then
+        OFF_REASON="rfkill soft block"
+        return 0
+    fi
+    if ! nm_wwan_enabled; then
+        OFF_REASON="NetworkManager WWAN switch off - turn it back on with 'nmcli radio wwan on'"
+        return 0
+    fi
+    return 1
+}
+
+# --- waiting ----------------------------------------------------------------
+
+# poll <timeout-seconds> <interval-seconds> <predicate...>
+poll() {
+    local timeout=$1 interval=$2 elapsed=0
+    shift 2
+    while :; do
+        "$@" && return 0
+        [ "$elapsed" -ge "$timeout" ] && return 1
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+    done
+}
+
+wait_healthy()      { poll "$1" 2 is_healthy; }
+wait_nm_connected() { poll "$1" 2 nm_connected; }
+wait_nm_idle()      { poll "$1" 1 nm_idle; }
+wait_mm_idle()      { poll "$1" 1 mm_idle; }
+
+# I4: the device's config space answers even while unbound, independently of
+# the driver, so this is the one honest signal that the link is back.
+wait_pci_config_ready() {
+    local deadline=$1 vid i=0
+    while [ "$i" -lt $((deadline * 5)) ]; do
+        vid=$(od -An -tx1 -N4 "/sys/bus/pci/devices/$DEV/config" 2>/dev/null | tr -d ' \n')
+        [ -n "$vid" ] && [ "$vid" != "ffffffff" ] && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# I5: a real packet test. Retried, because the route is installed
+# asynchronously by 99-wwan-fix-route once NM fires its "up" event.
+ping_ok() {
+    ip -4 addr show dev "$KDEV" 2>/dev/null | grep -q 'inet ' || return 1
+    ping -I "$KDEV" -c 2 -W 2 "$PING_TARGET" >/dev/null 2>&1
+}
+
+data_plane_ok() { poll "${1:-12}" 3 ping_ok; }
+
+# --- actions ----------------------------------------------------------------
+
 unbind_driver() {
     is_bound && echo "$DEV" > "/sys/bus/pci/drivers/$DRIVER/unbind"
 }
@@ -191,276 +187,176 @@ bind_driver() {
     is_bound || echo "$DEV" > "/sys/bus/pci/drivers/$DRIVER/bind"
 }
 
-wait_pci_config_ready() {
-    local vid
-    for _ in $(seq 1 "$1"); do
-        vid=$(od -An -tx1 -N4 "/sys/bus/pci/devices/$DEV/config" 2>/dev/null | tr -d ' \n')
-        [ -n "$vid" ] && [ "$vid" != "ffffffff" ] && return 0
-        sleep 0.2
-    done
-    return 1
-}
-
-wait_healthy() {
-    for _ in $(seq 1 "$1"); do
-        is_healthy && return 0
-        sleep 2
-    done
-    return 1
-}
-
-mm_state() {
-    timeout 3 mmcli -m any --output-keyvalue 2>/dev/null | grep '^modem\.generic\.state ' | awk -F': ' '{print $2}'
-}
-
-# True if WWAN is soft-blocked via rfkill - i.e. off on purpose (airplane
-# mode, manually turned off, whatever). Checked before any recovery action
-# so this script never fights an intentional rfkill block.
-wwan_radio_blocked() {
-    rfkill list wwan 2>/dev/null | grep -q 'Soft blocked: yes'
-}
-
-# Waits for ModemManager's own enable attempt to land somewhere other
-# than "disabled". Returns failure only if it settles into (and stays)
-# disabled - i.e. MM tried and gave up, not just "hasn't gotten there yet".
-wait_mm_enabled() {
-    for _ in $(seq 1 "$1"); do
-        case "$(mm_state)" in
-            ""|disabled) : ;;
-            *) return 0 ;;
-        esac
-        sleep 2
-    done
-    [ "$(mm_state)" = "disabled" ] && return 1 || return 0
-}
-
-# wait_mm_enabled alone stopped being sufficient after the 2026-07-25 NM
-# upgrade (see header). Try a direct enable before giving up.
-ensure_enabled() {
-    wait_mm_enabled "$1" && return 0
-    log "modem stuck disabled, trying direct enable"
-    timeout 10 mmcli -m any -e >/dev/null 2>&1
-    wait_mm_enabled 5
-}
-
-# Real connectivity test, not just "MM says connected" - see the
-# 2026-08-06 header note. Pings straight out the kernel interface (NM
-# device name is $NMDEV, kernel iface is wwan0). Retries with a wait
-# between attempts since right after enable/reconnect the route isn't up
-# yet - installed asynchronously by 99-wwan-fix-route once NM fires its
-# "up" dispatcher event - so an immediate single check would false-negative
-# on a modem that's actually fine and just hasn't finished that step yet.
-# 1.1.1.1 is a well-known, highly-available anycast target - not carrier-
-# or DNS-dependent, so a failure here means real data-plane trouble.
-data_plane_ok() {
-    local tries="${1:-5}"
-    local i
-    for i in $(seq 1 "$tries"); do
-        if ip -4 addr show dev wwan0 2>/dev/null | grep -q 'inet '; then
-            ping -I wwan0 -c 2 -W 2 1.1.1.1 >/dev/null 2>&1 && return 0
-        fi
-        sleep 2
-    done
-    return 1
-}
-
-# Full QMI/MBIM firmware reset - one level past ensure_enabled/
-# recover_cycle, which only ever cycle the NM/MM bearer or re-probe the
-# PCI device. Neither touches modem firmware state, which is what was
-# actually wedged on 2026-08-06 (control plane fine, data plane dead).
-# mmcli -m any handles the post-reset re-enumeration (modem index can
-# change across a reset).
-reset_modem() {
-    log "resetting modem firmware (data plane check failed)"
-    timeout 30 mmcli -m any --reset >/dev/null 2>&1
-    wait_healthy 15 || return 1
-    ensure_enabled 15
-}
-
 remove_device() {
     [ -e "/sys/bus/pci/devices/$DEV" ] && echo 1 > "/sys/bus/pci/devices/$DEV/remove"
 }
 
 rescan() { echo 1 > /sys/bus/pci/rescan; }
 
-# One remove+rescan cycle, then wait for both the sysfs node and MM's
-# enable to land. Called (repeatedly, with backoff) by
-# recover_cycle_retrying below.
-recover_cycle() {
+# I6: the ladder, gentlest rung first. NM and MM get to do their own job before
+# we touch anything; we only intervene where they have demonstrably stopped.
+reach_connected() {
+    local out
+
+    wait_healthy 30 || { log "no wwan0 device node"; return 1; }
+    wait_nm_connected 60 && return 0
+
+    case "$(mm_state)" in
+        ""|disabled)
+            if ! out=$(timeout 15 mmcli -m any -e 2>&1); then
+                log "direct enable failed: $out"
+                return 1
+            fi
+            log "modem was disabled, enabled it directly"
+            wait_nm_connected 45 && return 0
+            ;;
+    esac
+
+    log "modem is '$(mm_state)' but NM has not activated $NMDEV, asking NM to connect"
+    timeout 30 nmcli device connect "$NMDEV" >/dev/null 2>&1
+    wait_nm_connected 45
+}
+
+# I1/I3: remove+rescan is the only thing that clears the error-47 wedge, but it
+# is a full re-enumeration - last resort, never pre-suspend, never in a loop.
+remove_rescan() {
+    log "PCI remove+rescan"
     remove_device
     sleep 2
     rescan
-    wait_healthy 15 || return 1
-    ensure_enabled 10
+    wait_healthy 30 || return 1
+    reach_connected
 }
 
-# 2026-08-06 (2nd finding): a single recover_cycle only clears the error-47
-# wedge about half the time in practice (see header note) - it's the right
-# mechanism, just not reliable as a one-shot. Retry it with backoff before
-# giving up, so an unlucky first attempt doesn't leave the modem dead until
-# someone notices and re-runs this by hand.
-recover_cycle_retrying() {
-    local attempts="${1:-4}"
-    local i
-    for i in $(seq 1 "$attempts"); do
-        log "remove+rescan attempt $i/$attempts"
-        if recover_cycle; then
-            [ "$i" -gt 1 ] && log "remove+rescan succeeded on attempt $i/$attempts"
-            return 0
-        fi
-        [ "$i" -lt "$attempts" ] && sleep $((i * 3))
-    done
+# I5: one level past remove+rescan - the only thing that clears a live control
+# plane sitting on top of a dead PDN session. MM re-enumerates the modem index
+# across a reset, which is why everything here goes through `mmcli -m any`.
+reset_modem() {
+    log "resetting modem firmware"
+    timeout 30 mmcli -m any --reset >/dev/null 2>&1
+    sleep 5
+    wait_healthy 30 || return 1
+    reach_connected
+}
+
+# I9
+hard_recovery_allowed() {
+    local last now
+    [ -f "$STAMP" ] || return 0
+    last=$(cat "$STAMP" 2>/dev/null)
+    [ -n "$last" ] || return 0
+    now=$(date +%s)
+    [ $((now - last)) -ge "$HARD_COOLDOWN" ]
+}
+
+mark_hard_recovery() { date +%s > "$STAMP"; }
+
+# --- the state machine ------------------------------------------------------
+
+do_recovery() {
+    local ctx=$1
+
+    if wwan_off_on_purpose; then
+        log "$ctx: WWAN is off on purpose ($OFF_REASON) - leaving the modem alone"
+        return 0
+    fi
+
+    if reach_connected && data_plane_ok 12; then
+        log "$ctx: connected, data plane verified"
+        return 0
+    fi
+
+    if ! hard_recovery_allowed; then
+        log "$ctx: modem unusable, but the last destructive recovery was under ${HARD_COOLDOWN}s ago and did not help - backing off instead of thrashing the device. Run 'quectel-wwan-fix.sh check'."
+        return 1
+    fi
+    mark_hard_recovery
+
+    if nm_connected; then
+        # I5: control plane fine, data plane dead.
+        log "$ctx: NM says connected but no data - escalating to firmware reset"
+        reset_modem
+    else
+        log "$ctx: modem never reached connected - escalating to remove+rescan"
+        remove_rescan
+    fi
+
+    if data_plane_ok 12; then
+        log "$ctx: recovered"
+        return 0
+    fi
+
+    log "$ctx: still unusable after destructive recovery - giving up until the next boot/resume"
     return 1
 }
 
-nm_state() {
-    timeout 3 nmcli -g GENERAL.STATE device show "$NMDEV" 2>/dev/null | cut -d' ' -f1
-}
-
-wait_idle() {
-    for _ in $(seq 1 "$1"); do
-        case "$(nm_state)" in
-            ""|20|30) return 0 ;;  # gone, unavailable, or disconnected
-        esac
-        sleep 1
-    done
-    return 1
-}
-
-# NM reporting the device idle/disconnected doesn't mean ModemManager's own
-# bearer teardown - and the MHI ring underneath it - has actually finished;
-# NM's state can flip to disconnected before that completes. Poll MM's own
-# state directly too, one layer closer to the transport. This only ever
-# *waits*; per the 2026-07-21 lesson above, it must never issue its own
-# disconnect - that raced MM's in-flight one and wedged the modem hard
-# enough to need a reboot.
-mm_bearer_busy() {
-    case "$(mm_state)" in
-        connected|connecting|disconnecting) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-wait_mm_idle() {
-    for _ in $(seq 1 "$1"); do
-        mm_bearer_busy || return 0
-        sleep 1
-    done
-    return 1
-}
-
-# Launches the actual recovery (the 'recover' case below) as its own
-# transient systemd unit, genuinely detached from systemd-suspend.service.
-# A plain `(...) & disown` is NOT enough here: disown only stops bash
-# from sending SIGHUP, it does not remove the child from its cgroup, and
-# systemd-suspend.service has KillMode=control-group - the moment that
-# service unit stops (right after this post hook returns), systemd kills
-# every process still in its cgroup, disowned or not. Confirmed live
-# 2026-07-30: the old disowned subshell never got to run ensure_enabled
-# at all - a manual `mmcli -e` right after worked instantly, proving MM
-# was fine and ready, nothing ever called it.
+# I8: a genuinely detached, single-instance recovery. `(...) & disown` is not
+# enough: disown stops the SIGHUP but leaves the child in
+# systemd-suspend.service's cgroup, and that unit has KillMode=control-group,
+# so everything in it dies the moment the post hook returns (confirmed live
+# 2026-07-30 - the old disowned subshell never ran at all). The fixed unit name
+# is what keeps two recoveries from running at once.
 recover_in_background() {
-    systemd-run --quiet --collect --unit="quectel-wwan-recover-$$" \
+    systemctl stop "$RECOVER_UNIT.service" >/dev/null 2>&1
+    systemd-run --quiet --collect --unit="$RECOVER_UNIT" \
+        --property=RuntimeMaxSec=600 \
         /usr/local/sbin/quectel-wwan-fix.sh recover
 }
 
+# --- entry points -----------------------------------------------------------
+
 case "$1" in
     pre)
-        # Do not issue our own disconnect (see history above) - just give
-        # ModemManager's own in-flight teardown a few seconds to land.
-        case "$(nm_state)" in
-            ""|20|30) : ;;  # already idle, nothing to do
-            *)
-                if wait_idle 8; then
-                    log "pre-suspend: gsm connection settled before suspend (NM)"
-                else
-                    log "pre-suspend: gsm connection still busy after 8s (NM), suspending anyway"
-                fi
-                ;;
-        esac
-        if wait_mm_idle 10; then
-            log "pre-suspend: modem bearer confirmed idle (MM)"
-        else
-            log "pre-suspend: modem bearer still busy ($(mm_state)) after 10s, suspending anyway"
-        fi
-        # Even MM-confirmed idle doesn't guarantee the MHI ring has fully
-        # drained yet - that gap is what let mhi_pci_suspend() see stale
-        # in-flight elements at freeze time. /sys/kernel/debug/mhi doesn't
-        # exist on this kernel, so there's no way to poll the ring
-        # directly; this is a fixed extra safety margin, not a real check.
+        # I8: never let a recovery run into a suspend.
+        systemctl stop "$RECOVER_UNIT.service" >/dev/null 2>&1
+        # I2: only ever wait. Neither of these is proof the MHI ring has
+        # drained (I3 is what actually fixes that) - they just avoid unbinding
+        # in the middle of an active session.
+        wait_nm_idle 8 ||
+            log "pre-suspend: NM still busy after 8s, continuing"
+        wait_mm_idle 10 ||
+            log "pre-suspend: modem bearer still '$(mm_state)' after 10s, continuing"
         sleep 2
-        # The actual fix (see 3rd 2026-07-30 note): detach the driver so
-        # mhi_pci_suspend() never runs at all. Everything above is just
-        # trying to let the modem settle first before we do this.
-        log "pre-suspend: unbinding mhi-pci-generic driver"
+        log "pre-suspend: unbinding $DRIVER"
         unbind_driver
         ;;
     post)
-        if wait_pci_config_ready 25; then
-            log "post-resume: PCI link back, rebinding mhi-pci-generic driver"
-        else
-            log "post-resume: PCI config space still not answering after 5s, rebinding anyway"
+        # A recovery interrupted by I8's stop can leave the device off the bus.
+        if [ ! -e "/sys/bus/pci/devices/$DEV" ]; then
+            log "post-resume: PCI device missing (interrupted recovery?) - rescanning"
+            rescan
+            sleep 2
         fi
+        wait_pci_config_ready 5 ||
+            log "post-resume: PCI config space still not answering after 5s, rebinding anyway"
+        log "post-resume: rebinding $DRIVER"
         bind_driver
         recover_in_background
         ;;
     recover)
-        # Runs as its own transient unit via systemd-run (see
-        # recover_in_background) - not invoked directly by systemd-sleep.
-        if wwan_radio_blocked; then
-            log "WWAN radio soft-blocked (rfkill) - leaving modem off, no recovery needed"
-            exit 0
-        fi
-        if wait_healthy 30 && ensure_enabled 10; then
-            log "modem recovered after resume"
-        else
-            log "modem not enabled after resume, forcing remove+rescan"
-            if recover_cycle_retrying; then
-                log "modem recovered after remove+rescan"
-            else
-                log "modem still not enabled after resume + remove+rescan retries exhausted"
-                exit 1
-            fi
-        fi
-        # MM reporting connected/registered doesn't mean data actually
-        # flows - see 2026-08-06 header note. Verify before declaring
-        # victory; escalate to a full firmware reset if it doesn't.
-        if data_plane_ok 10; then
-            log "data plane verified after resume"
-            exit 0
-        fi
-        if reset_modem && data_plane_ok 10; then
-            log "modem recovered after firmware reset"
-            exit 0
-        fi
-        log "modem enabled but data plane still dead after firmware reset"
-        exit 1
+        do_recovery resume
         ;;
     boot)
-        if wwan_radio_blocked; then
-            log "WWAN radio soft-blocked (rfkill) - leaving modem off, no recovery needed"
-            exit 0
+        do_recovery boot
+        ;;
+    check)
+        printf 'NM WWAN switch : %s\n' "$(nmcli -t -f WWAN radio 2>/dev/null)"
+        printf 'rfkill wwan    : %s\n' "$(rfkill_blocked && echo 'SOFT BLOCKED' || echo unblocked)"
+        printf 'PCI driver     : %s\n' "$(is_bound && echo bound || echo UNBOUND)"
+        printf 'wwan0 node     : %s\n' "$(is_healthy && echo present || echo MISSING)"
+        printf 'ModemManager   : %s\n' "$(mm_state)"
+        printf 'NM device      : %s\n' "$(timeout 5 nmcli -g GENERAL.STATE device show "$NMDEV" 2>/dev/null)"
+        printf 'address        : %s\n' "$(ip -4 -br addr show dev "$KDEV" 2>/dev/null)"
+        printf 'data plane     : %s\n' "$(ping_ok && echo ok || echo DEAD)"
+        if [ -f "$STAMP" ]; then
+            printf 'last hard fix  : %ss ago\n' "$(( $(date +%s) - $(cat "$STAMP") ))"
         fi
-        if wait_healthy 15 && ensure_enabled 10; then
-            log "modem healthy at boot"
-        else
-            log "modem not enabled after 30s wait, forcing PCI remove+rescan"
-            if recover_cycle_retrying; then
-                log "modem recovered after PCI rescan"
-            else
-                log "modem still not enabled after PCI rescan retries exhausted"
-                exit 1
-            fi
+        if wwan_off_on_purpose; then
+            printf '\nWWAN is off on purpose: %s\n' "$OFF_REASON"
         fi
-        if data_plane_ok 10; then
-            log "data plane verified at boot, no action needed"
-            exit 0
-        fi
-        if reset_modem && data_plane_ok 10; then
-            log "modem recovered after firmware reset"
-            exit 0
-        fi
-        log "modem enabled but data plane still dead after firmware reset"
-        exit 1
+        ;;
+    *)
+        echo "usage: ${0##*/} pre|post|boot|recover|check" >&2
+        exit 2
         ;;
 esac

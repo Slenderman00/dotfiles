@@ -1,10 +1,15 @@
 [Unit]
 Description=Recover wedged Quectel WWAN modem (PCI MHI) on boot
-After=multi-user.target
+# The script asks ModemManager and NetworkManager for state, so it is pointless
+# before they are up. It never blocks anything: nothing is ordered after it.
+After=multi-user.target NetworkManager.service ModemManager.service
+Wants=ModemManager.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/quectel-wwan-fix.sh boot
+# Worst case is one remove+rescan plus its waits; anything longer is a hang.
+TimeoutStartSec=300
 
 [Install]
 WantedBy=multi-user.target
