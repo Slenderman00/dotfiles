@@ -94,23 +94,20 @@ actually supposed to be on right now?*
     The link is now `Unmanaged=yes`. `20-wlan.network` and `20-ethernet.network`
     have the same shape and the same conflict with NM; they were left alone.
 
-11. **A second default route over the modem with metric 0.** Alongside the
-    intended `default via <gw> dev wwan0 proto static metric 700`, the kernel
-    also carries `default via <gw> dev wwan0 proto unspec` with no metric, i.e.
-    metric 0 — which beats wlan0's 600, so `ip route get 1.1.1.1` goes out the
-    modem and all traffic silently runs over metered mobile data while on
-    Wi-Fi. It appears in NM's own applied config (`nmcli -f IP4.ROUTE device
-    show wwan0mbim0` → `IP4.ROUTE[3]: dst = 0.0.0.0/0, mt = 0`), so it is most
-    likely NM's own device route rather than networkd's — *unconfirmed*. Recheck
-    after the `Unmanaged=yes` change lands:
+11. **systemd-networkd's default route over the modem had metric 0.** Alongside
+    the intended `default via <gw> dev wwan0 proto static metric 700`, the
+    kernel carried a second `default via <gw> dev wwan0 proto unspec` with no
+    metric — i.e. metric 0, which beats wlan0's 600, so `ip route get 1.1.1.1`
+    went out the modem and all traffic ran over metered mobile data while on
+    Wi-Fi. It also showed up in NM's applied config (`IP4.ROUTE[3]: dst =
+    0.0.0.0/0, mt = 0`), which made it look like NM's own device route.
 
-    ```
-    ip route show default
-    nmcli -f IP4.ROUTE device show wwan0mbim0
-    ```
-
-    If it is still there with networkd off the link, it is NM's, and the fix is
-    `ipv4.route-metric 700` on the `Telia 4G` connection.
+    It was networkd's. Confirmed by the `Unmanaged=yes` change in item 10:
+    with networkd off the link, the metric-0 route is gone, NM shows only its
+    two metric-700 routes, and the default path is back on wlan0. No
+    `ipv4.route-metric` change on the `Telia 4G` connection is needed. Note
+    that `RouteMetric=700` was set in the old `20-wwan.network` and did not
+    apply to this route — it only covers `[DHCPv4]` and `[IPv6AcceptRA]`.
 
 ## Why this is a script and not a kernel module
 
