@@ -8,8 +8,10 @@ Wants=ModemManager.service
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/quectel-wwan-fix.sh boot
-# Worst case is one remove+rescan plus its waits; anything longer is a hang.
-TimeoutStartSec=300
+# Worst case is three link-reset cycles plus their waits, which is bounded by
+# the same 600s the transient recovery unit uses (RuntimeMaxSec in the script's
+# recover_in_background). Anything longer is a hang.
+TimeoutStartSec=600
 
 [Install]
 WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 # Quectel EM160R-GL on the X1 Carbon Gen 12
 
 Everything here exists because of one modem. The invariants — the things that
-must not be re-litigated — are the `I1`..`I9` list at the top of
+must not be re-litigated — are the `I1`..`I13` list at the top of
 `manual/usr/local/sbin/quectel-wwan-fix.sh`. Read that before changing
 anything. The narrative version of how each one was learned is archived at the
 bottom of this file.
@@ -16,12 +16,21 @@ journalctl -t quectel-wwan-fix -n 50
 `check` answers the question that cost three weeks of thrashing: *is the radio
 actually supposed to be on right now?*
 
+It also distinguishes the two states the old output conflated, which is the
+distinction that matters most in a hurry:
+
+- `PCI driver: UNBOUND` with `bus 08: populated` — the device is there, the
+  driver is not. Cheap to fix, `boot` will do it.
+- `bus 08: EMPTY` — the device is *off the bus*. Nothing at runtime gets it
+  back (item 12); if the port is not shown as held awake, this is cold-power-
+  cycle territory.
+
 ## The pieces
 
 | File | Job |
 |---|---|
 | `usr/local/sbin/quectel-wwan-fix.sh` | Recovery state machine. Invoked as `boot` by the service, `pre`/`post` by systemd around suspend via the symlink in `/usr/lib/systemd/system-sleep/`, `recover` by its own transient unit, and `check` by a human. |
-| `etc/systemd/system/wwan-modem-fix.service` | Runs the script with `boot` at startup, after NM and MM. Boot only — the escalation path does a live PCI remove, which must never run mid-suspend. |
+| `etc/systemd/system/wwan-modem-fix.service` | Runs the script with `boot` at startup, after NM and MM. Boot only — the escalation path resets the PCIe link, which must never run mid-suspend. |
 | `etc/NetworkManager/dispatcher.d/99-wwan-fix-route` | The address arrives with `noprefixroute`, so the on-link subnet route and the default route (metric 700) are asserted by hand when `wwan0mbim0` comes up. |
 | `etc/systemd/network/20-wwan.network` | Tells systemd-networkd to keep its hands off `wwan0`. NM owns it. |
 | `etc/udev/rules.d/99-disable-em160-rp-wakeup.rules` | PCI root port `00:1c.6` was waking the machine every ~90s via ACPI PME. Wakeup is disabled on the root port rather than pinning the modem in D0 — the D0 approach broke suspend and hurt WiFi throughput via RF coex. |
@@ -52,10 +61,20 @@ actually supposed to be on right now?*
    MM's visibility. Unbinding the driver pre-suspend — so the kernel never calls
    `mhi_pci_suspend()` — is what fixed it. That is *not* the same as I1: the
    device stays on the bus, nothing re-enumerates. (I3)
-5. **Rebinding too early drops the modem into EDL.** The probe's first MMIO read
-   on a link that has not retrained reads `0xffffffff`, fails MMIO setup, and
-   the modem falls back to the `qcom-sdx24` bootloader identity. Poll the
-   device's config space first. (I4)
+5. **Rebinding too early drops the modem into the bootloader.** The probe's
+   first MMIO read on a link that has not retrained reads `0xffffffff`, fails
+   MMIO setup (`CHDB offset: 0xffffffff is out of range` → `Error configuring
+   MMIO registers` → `MHI did not enter READY state`), and the modem falls back
+   to PBL.
+
+   **Polling config space is not the gate.** That was the 2026-07-31 fix and it
+   never worked: config space answers over the link long before the endpoint's
+   BARs are live, so `wait_pci_config_ready` returned in well under a second and
+   the probe still landed cold. Every post-resume rebind between 2026-07-31 and
+   2026-08-19 hit the fault — which is why the recovery ladder ran on *every
+   single resume* for three weeks and was mistaken for a flaky modem. The gate
+   is a settle delay plus verification: bind, watch the kernel log for the MMIO
+   fault, and on failure unbind and rebind with a doubled settle (I12). (I4)
 6. **NetworkManager's WWAN switch is not the kernel's rfkill switch.**
    `nmcli radio wwan off` persists in `/var/lib/NetworkManager/NetworkManager.state`
    and survives reboots, while kernel rfkill reads *unblocked*. From 2026-08-10
@@ -76,9 +95,14 @@ actually supposed to be on right now?*
    recovery that outlived its resume kept doing remove+rescan while the next
    resume's recovery ran against the same device (2026-08-14 13:41 → 14:07).
    Fixed unit name, and `pre` stops it. (I8)
-9. **Retrying a destructive fix is not a fix.** remove+rescan and `mmcli --reset`
-   are rate-limited to one per 15 minutes; if one just happened and did not
-   help, the next one will not either. Back off and log loudly. (I9)
+9. **Rate-limit escalation across events, not the steps within one recovery.**
+   The original form of this — "retrying a destructive fix is not a fix" — was
+   over-generalised from the 2026-08-10..18 storms, and those were pointless
+   because the radio was off on purpose (item 6), not because a repeated reset
+   never works. Read as the latter it did real damage: the 2026-08-18 rewrite
+   cut recovery to a single destructive cycle, and this hardware has never once
+   recovered in one (item 13). One `do_recovery()` per 15 minutes; the cycles
+   inside it are bounded by their own try counts. (I9)
 10. **systemd-networkd was managing `wwan0` in parallel with NM.**
     `20-wwan.network` matched `Type=wwan` and configured the same link NM owns.
     Directly evidenced, not inferred:
@@ -109,6 +133,68 @@ actually supposed to be on right now?*
     that `RouteMetric=700` was set in the old `20-wwan.network` and did not
     apply to this route — it only covers `[DHCPv4]` and `[IPv6AcceptRA]`.
 
+12. **Never `echo 1 > /sys/bus/pci/devices/0000:08:00.0/remove`.** It is a
+    one-way door on this machine. Root port `00:1c.6` has **no hotplug
+    controller** (no entry under `/sys/bus/pci/slots/` maps to it) and
+    `reset_method: pm`. The moment bus 08 is empty the port drops to `D3cold`,
+    the link is down, and `echo 1 > /sys/bus/pci/rescan` can never reach the
+    device again.
+
+    Confirmed the hard way on 2026-08-19. After one script-initiated
+    remove+rescan left the modem off the bus, none of the following produced a
+    *single* kernel log line:
+
+    - `echo 1 > /sys/bus/pci/rescan` (repeatedly)
+    - `echo on > .../0000:00:1c.6/power/control` — port stayed `D3cold`
+    - `rfkill block wwan` / `unblock wwan` — the ACPI switch works, but there
+      was no device on the bus for it to re-enumerate into
+
+    Removing and rescanning the **root port itself** did work (bus 0 is always
+    enumerable), and brought the port back in `D0` with `pcieport` rebound —
+    but bus 08 still came up empty (`disabling bridge window … to [bus 08]
+    (unused)`), and a subsequent `reset_subordinate` + rfkill cycle did not
+    bring the modem back either. The modem was gone until a cold power cycle.
+
+    So: recovery goes through the **parent port**, never the endpoint. A
+    secondary bus reset (`reset_subordinate`) drives PERST# at the M.2 device —
+    the strongest reset available at runtime — and unlike a remove it cannot
+    strand anything, because the port stays enumerated from bus 0 regardless of
+    what the endpoint does. (I10)
+
+13. **One reset cycle is never enough, and re-enumeration cannot fix a
+    bootloader.** Across the entire journal:
+
+    | | attempts | successes |
+    |---|---|---|
+    | first cycle | 20 | **0** |
+    | second cycle | 17 | **17** |
+
+    The first cycle re-enumerates the device under its EDL identity
+    (`17cb:0304`, `qcom-sdx24`, which then fails to load
+    `qcom/prog_firehose_sdx24.mbn`) — that is what clears the wedge. The second
+    brings it back as `1eac:100d` with the wwan ports attached. The 2026-08-18
+    rewrite replaced a 4-attempt loop with a single attempt, so it stopped
+    exactly one cycle short on every resume, every time.
+
+    A modem *already* in PBL — `No firmware image defined or !sbl_size ||
+    !seg_len`, which appears in the journal exactly three times, once for each
+    resume under that rewrite — is a firmware-load state, not an enumeration
+    one. Reset it while it is on the bus; never remove it (item 12). (I11)
+
+14. **Unbind/rebind is free — use it before anything else.** It does not
+    re-enumerate and cannot strand the device, and it is the correct response
+    to the item 5 MMIO fault. The old code treated a failed probe as grounds
+    for destructive escalation, which is how a two-second retry turned into a
+    PCI remove. (I12)
+
+15. **The `D0` pin on the root port is scoped to a running recovery and must
+    never survive into a suspend.** Pinning `00:1c.6` in `D0` permanently broke
+    suspend and tanked WiFi throughput via RF coex — that is why
+    `99-disable-em160-rp-wakeup.rules` disables PME wakeup instead of forcing
+    `D0`. But the pin is also the only thing keeping an empty bus 08 reachable
+    (item 12), so a *failed* recovery deliberately leaves it held rather than
+    stranding the device; the `pre` hook releases it before every suspend. (I13)
+
 ## Why this is a script and not a kernel module
 
 Because nothing here is a kernel problem the machine can solve on its own. The
@@ -125,7 +211,7 @@ worse: it would have fought NM from a place where NM's intent is invisible.
 ## Archive: the original script header, verbatim
 
 Kept because it is the primary source for the dates and log evidence behind the
-invariants. Superseded as *instructions* by the `I1`..`I9` list in the script.
+invariants. Superseded as *instructions* by the `I1`..`I13` list in the script.
 
 ```
 !/bin/sh
