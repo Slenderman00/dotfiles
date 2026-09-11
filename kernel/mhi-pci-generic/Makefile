@@ -18,7 +18,7 @@ KDIR ?= /usr/lib/modules/$(KVER)/build
 # srcversion of the stock module built from upstream/pci_generic.c. It is a
 # checksum of the driver source, so a match means the kernel ships exactly the
 # file the patches were written against.
-BASELINE_SRCVERSION := 875261CCFF7934C97F778D1
+BASELINE_SRCVERSION := F0448EDD86102DEB94D3F86
 STOCK_MODULE := $(firstword $(wildcard /usr/lib/modules/$(KVER)/kernel/drivers/bus/mhi/host/mhi_pci_generic.ko*))
 
 PATCHES := $(sort $(wildcard patches/*.patch))

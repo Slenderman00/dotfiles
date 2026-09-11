@@ -1,4 +1,4 @@
-From 98c22a964755dfbe70dd326d730a9119fcfea2bc Mon Sep 17 00:00:00 2001
+From 7dedf0e4608290397c094cfa62a4d8693d21790c Mon Sep 17 00:00:00 2001
 From: Joar Heimonen <contact@joar.me>
 Date: Fri, 11 Sep 2026 08:11:28 +0200
 Subject: [PATCH 4/6] bus: mhi: host: pci_generic: Power MHI down across system
@@ -37,7 +37,7 @@ either way.
  1 file changed, 57 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index 5f8ed13..72b365d 100644
+index 150c4ae..707fd91 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
 @@ -47,6 +47,9 @@
@@ -66,7 +66,7 @@ index 5f8ed13..72b365d 100644
  };
  
  static const struct mhi_pci_dev_info mhi_quectel_rm5xx_info = {
-@@ -1083,6 +1088,7 @@ struct mhi_pci_device {
+@@ -1096,6 +1101,7 @@ struct mhi_pci_device {
  	struct timer_list health_check_timer;
  	unsigned long status;
  	bool reset_on_remove;
@@ -74,7 +74,7 @@ index 5f8ed13..72b365d 100644
  };
  
  static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
-@@ -1447,6 +1453,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1461,6 +1467,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (!pdev->is_virtfn)
  		mhi_pdev->reset_on_remove = info->reset_on_remove;
  
@@ -87,7 +87,7 @@ index 5f8ed13..72b365d 100644
  	if (info->edl_trigger)
  		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
  
-@@ -1782,12 +1794,43 @@ static void __maybe_unused mhi_pci_complete(struct device *dev)
+@@ -1796,12 +1808,43 @@ static void __maybe_unused mhi_pci_complete(struct device *dev)
  		queue_work(system_long_wq, &mhi_pdev->recovery_work);
  }
  
@@ -131,7 +131,7 @@ index 5f8ed13..72b365d 100644
  	ret = mhi_pci_runtime_suspend(dev);
  	if (ret) {
  		/* The PM core does not call ->resume for a device whose
-@@ -1801,12 +1844,21 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+@@ -1815,12 +1858,21 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
  
  static int __maybe_unused mhi_pci_resume(struct device *dev)
  {

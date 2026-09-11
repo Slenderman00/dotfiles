@@ -1,4 +1,4 @@
-From dd5e60e186677c686e4ce1a42521e02014f151b3 Mon Sep 17 00:00:00 2001
+From 735eaaa297f648162fdbd78f562543ab275dd2c0 Mon Sep 17 00:00:00 2001
 From: Joar Heimonen <contact@joar.me>
 Date: Fri, 11 Sep 2026 08:13:43 +0200
 Subject: [PATCH 5/6] bus: mhi: host: pci_generic: Let the MHI BAR settle
@@ -43,7 +43,7 @@ Set it to 2000 ms for the EM1xx.
  1 file changed, 163 insertions(+), 21 deletions(-)
 
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index 72b365d..183e011 100644
+index 707fd91..ddd549f 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
 @@ -23,6 +23,11 @@
@@ -84,7 +84,7 @@ index 72b365d..183e011 100644
  };
  
  static const struct mhi_pci_dev_info mhi_quectel_rm5xx_info = {
-@@ -1089,6 +1099,8 @@ struct mhi_pci_device {
+@@ -1102,6 +1112,8 @@ struct mhi_pci_device {
  	unsigned long status;
  	bool reset_on_remove;
  	bool sleep_power_down;
@@ -93,7 +93,7 @@ index 72b365d..183e011 100644
  };
  
  static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
-@@ -1277,6 +1289,128 @@ static bool mhi_pci_recovery_stopping(struct mhi_pci_device *mhi_pdev)
+@@ -1291,6 +1303,128 @@ static bool mhi_pci_recovery_stopping(struct mhi_pci_device *mhi_pdev)
  	return test_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
  }
  
@@ -222,7 +222,7 @@ index 72b365d..183e011 100644
  static void mhi_pci_recovery_work(struct work_struct *work)
  {
  	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
-@@ -1314,20 +1448,17 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+@@ -1328,20 +1462,17 @@ static void mhi_pci_recovery_work(struct work_struct *work)
  	pci_load_saved_state(pdev, mhi_pdev->pci_state);
  	pci_restore_state(pdev);
  
@@ -246,7 +246,7 @@ index 72b365d..183e011 100644
  	dev_dbg(&pdev->dev, "Recovery completed\n");
  
  	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
-@@ -1337,8 +1468,6 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+@@ -1351,8 +1482,6 @@ static void mhi_pci_recovery_work(struct work_struct *work)
  
  	goto out;
  
@@ -255,7 +255,7 @@ index 72b365d..183e011 100644
  err_try_reset:
  	if (mhi_pci_recovery_stopping(mhi_pdev))
  		return;
-@@ -1346,6 +1475,11 @@ err_try_reset:
+@@ -1360,6 +1489,11 @@ err_try_reset:
  	err = pci_try_reset_function(pdev);
  	if (err)
  		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
@@ -267,7 +267,7 @@ index 72b365d..183e011 100644
  out:
  	mhi_pci_recovery_done(mhi_pdev);
  }
-@@ -1453,6 +1587,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1467,6 +1601,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (!pdev->is_virtfn)
  		mhi_pdev->reset_on_remove = info->reset_on_remove;
  
@@ -277,7 +277,7 @@ index 72b365d..183e011 100644
  	mhi_pdev->sleep_power_down = info->sleep_power_down;
  	if (mhi_pdev->sleep_power_down) {
  		/* ->suspend must run even if the device is runtime suspended */
-@@ -1489,6 +1626,17 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1503,6 +1640,17 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (err)
  		return err;
  
@@ -295,7 +295,7 @@ index 72b365d..183e011 100644
  	/* MHI bus does not power up the controller by default */
  	err = mhi_prepare_for_power_up(mhi_cntrl);
  	if (err) {
-@@ -1508,6 +1656,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1522,6 +1670,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (!pdev->is_virtfn)
  		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
  
@@ -303,7 +303,7 @@ index 72b365d..183e011 100644
  	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
  	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
  		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
-@@ -1599,24 +1748,17 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
+@@ -1613,24 +1762,17 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
  	pci_load_saved_state(pdev, mhi_pdev->pci_state);
  	pci_restore_state(pdev);
  

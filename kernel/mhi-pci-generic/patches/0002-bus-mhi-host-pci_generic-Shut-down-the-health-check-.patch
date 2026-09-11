@@ -1,4 +1,4 @@
-From 70153aa05833eccaaf024242a92a23ee435e94c3 Mon Sep 17 00:00:00 2001
+From c1486111f3ffa7d49eed149f7f7ac1479cf72a1e Mon Sep 17 00:00:00 2001
 From: Joar Heimonen <contact@joar.me>
 Date: Fri, 11 Sep 2026 08:07:12 +0200
 Subject: [PATCH 2/6] bus: mhi: host: pci_generic: Shut down the health check
@@ -16,10 +16,10 @@ the order in which the timer and the work stop no longer matters.
  1 file changed, 4 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index e84ec84..57de9d9 100644
+index d84d7bf..318ce2b 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
-@@ -1468,8 +1468,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+@@ -1482,8 +1482,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
  	pm_runtime_forbid(&pdev->dev);
  	pci_disable_sriov(pdev);
  

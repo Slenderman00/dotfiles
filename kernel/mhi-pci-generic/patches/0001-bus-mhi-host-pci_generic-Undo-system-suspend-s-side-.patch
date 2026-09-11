@@ -1,4 +1,4 @@
-From 49b40d61c9bd06a2f3bd5c7f8315d41f7e2b2100 Mon Sep 17 00:00:00 2001
+From 37b75c03011f96d7f8a44168cca8a7d7a5df73df Mon Sep 17 00:00:00 2001
 From: Joar Heimonen <contact@joar.me>
 Date: Fri, 11 Sep 2026 08:06:31 +0200
 Subject: [PATCH 1/6] bus: mhi: host: pci_generic: Undo system suspend's side
@@ -20,10 +20,10 @@ Re-enable runtime PM and re-arm the health check on the failure paths.
  1 file changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index a738333..e84ec84 100644
+index 0d0d9c7..d84d7bf 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
-@@ -1626,6 +1626,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+@@ -1640,6 +1640,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
  	if (err) {
  		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
  		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
@@ -35,7 +35,7 @@ index a738333..e84ec84 100644
  		return -EBUSY;
  	}
  
-@@ -1687,8 +1692,19 @@ err_recovery:
+@@ -1701,8 +1706,19 @@ err_recovery:
  
  static int  __maybe_unused mhi_pci_suspend(struct device *dev)
  {

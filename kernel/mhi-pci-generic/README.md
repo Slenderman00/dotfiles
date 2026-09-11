@@ -29,8 +29,8 @@ Not covered, and still userspace's job: the dead-PDN wedge (I5, `mmcli
 ```bash
 sudo pacman -S --needed dkms linux-zen-headers
 make clean
-sudo cp -rT . /usr/src/mhi-pci-generic-em160r-7.1.9.1
-sudo dkms install mhi-pci-generic-em160r/7.1.9.1
+sudo cp -rT . /usr/src/mhi-pci-generic-em160r-7.2.4.1
+sudo dkms install mhi-pci-generic-em160r/7.2.4.1
 ```
 
 Then take the old workaround out of the way. If the sleep hook stays, it keeps
@@ -50,7 +50,7 @@ cat /sys/module/mhi_pci_generic/srcversion
 ```
 
 `srcversion` is a checksum of the driver source. Stock is
-`875261CCFF7934C97F778D1`; this series is `48E85A0C983833E11C0EB54`.
+`F0448EDD86102DEB94D3F86`; this series is `591FE87B064416F9C7435F7`.
 
 The module is not in the initramfs, so the UKIs do not need rebuilding.
 
@@ -92,7 +92,7 @@ Watch with `journalctl -k -f | grep -E 'mhi|0000:08:00'`. Worth checking:
 ## Roll back
 
 ```bash
-sudo dkms remove mhi-pci-generic-em160r/7.1.9.1 --all
+sudo dkms remove mhi-pci-generic-em160r/7.2.4.1 --all
 sudo ../../manual/install.sh -y          # restores the sleep hook and service
 sudo modprobe -r mhi_pci_generic && sudo modprobe mhi_pci_generic
 ```

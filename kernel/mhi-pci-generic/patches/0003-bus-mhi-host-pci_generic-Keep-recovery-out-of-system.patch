@@ -1,4 +1,4 @@
-From 6fc6d69e57f8f4113ce8668116a455eb8c560f92 Mon Sep 17 00:00:00 2001
+From d106916f1ac4079ed4a2bc1328217fe11a6d670a Mon Sep 17 00:00:00 2001
 From: Joar Heimonen <contact@joar.me>
 Date: Fri, 11 Sep 2026 08:10:06 +0200
 Subject: [PATCH 3/6] bus: mhi: host: pci_generic: Keep recovery out of system
@@ -48,10 +48,10 @@ not wait out a whole recovery.
  1 file changed, 99 insertions(+), 9 deletions(-)
 
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index 57de9d9..5f8ed13 100644
+index 318ce2b..150c4ae 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
-@@ -1072,6 +1072,8 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
+@@ -1085,6 +1085,8 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
  enum mhi_pci_device_status {
  	MHI_PCI_DEV_STARTED,
  	MHI_PCI_DEV_SUSPENDED,
@@ -60,7 +60,7 @@ index 57de9d9..5f8ed13 100644
  };
  
  struct mhi_pci_device {
-@@ -1237,6 +1239,38 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
+@@ -1251,6 +1253,38 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
  	pm_runtime_put(mhi_cntrl->cntrl_dev);
  }
  
@@ -99,7 +99,7 @@ index 57de9d9..5f8ed13 100644
  static void mhi_pci_recovery_work(struct work_struct *work)
  {
  	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
-@@ -1245,6 +1279,18 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+@@ -1259,6 +1293,18 @@ static void mhi_pci_recovery_work(struct work_struct *work)
  	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
  	int err;
  
@@ -118,7 +118,7 @@ index 57de9d9..5f8ed13 100644
  	dev_warn(&pdev->dev, "device recovery started\n");
  
  	if (!pdev->is_virtfn)
-@@ -1265,6 +1311,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+@@ -1279,6 +1325,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
  	if (!mhi_pci_is_alive(mhi_cntrl))
  		goto err_try_reset;
  
@@ -128,7 +128,7 @@ index 57de9d9..5f8ed13 100644
  	err = mhi_prepare_for_power_up(mhi_cntrl);
  	if (err)
  		goto err_try_reset;
-@@ -1280,14 +1329,19 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+@@ -1294,14 +1343,19 @@ static void mhi_pci_recovery_work(struct work_struct *work)
  	if (!pdev->is_virtfn)
  		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
  
@@ -149,7 +149,7 @@ index 57de9d9..5f8ed13 100644
  }
  
  static void health_check(struct timer_list *t)
-@@ -1302,7 +1356,7 @@ static void health_check(struct timer_list *t)
+@@ -1316,7 +1370,7 @@ static void health_check(struct timer_list *t)
  
  	if (!mhi_pci_is_alive(mhi_cntrl)) {
  		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
@@ -158,7 +158,7 @@ index 57de9d9..5f8ed13 100644
  		return;
  	}
  
-@@ -1473,7 +1527,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+@@ -1487,7 +1541,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
  	 */
  	if (!pdev->is_virtfn)
  		timer_shutdown_sync(&mhi_pdev->health_check_timer);
@@ -171,7 +171,7 @@ index 57de9d9..5f8ed13 100644
  
  	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
  		mhi_power_down(mhi_cntrl, true);
-@@ -1594,7 +1652,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
+@@ -1608,7 +1666,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
  
  	dev_err(&pdev->dev, "PCI slot reset done\n");
  
@@ -180,7 +180,7 @@ index 57de9d9..5f8ed13 100644
  }
  
  static const struct pci_error_handlers mhi_pci_err_handler = {
-@@ -1618,7 +1676,9 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+@@ -1632,7 +1690,9 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
  	if (!pdev->is_virtfn)
  		timer_delete(&mhi_pdev->health_check_timer);
  
@@ -191,7 +191,7 @@ index 57de9d9..5f8ed13 100644
  
  	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
  			mhi_cntrl->ee != MHI_EE_AMSS)
-@@ -1687,12 +1747,41 @@ err_recovery:
+@@ -1701,12 +1761,41 @@ err_recovery:
  	 * procedure, trigger the recovery asynchronously to prevent system
  	 * suspend exit delaying.
  	 */
@@ -234,7 +234,7 @@ index 57de9d9..5f8ed13 100644
  static int  __maybe_unused mhi_pci_suspend(struct device *dev)
  {
  	int ret;
-@@ -1731,9 +1820,8 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
+@@ -1745,9 +1834,8 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
  	/* We want to stop all operations, hibernation does not guarantee that
  	 * device will be in the same state as before freezing, especially if
  	 * the intermediate restore kernel reinitializes MHI device with new
@@ -245,7 +245,7 @@ index 57de9d9..5f8ed13 100644
  	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
  		mhi_power_down(mhi_cntrl, true);
  		mhi_unprepare_after_power_down(mhi_cntrl);
-@@ -1747,7 +1835,7 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
+@@ -1761,7 +1849,7 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
  	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
  
  	/* Reinitialize the device */
@@ -254,7 +254,7 @@ index 57de9d9..5f8ed13 100644
  
  	return 0;
  }
-@@ -1755,6 +1843,8 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
+@@ -1769,6 +1857,8 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
  static const struct dev_pm_ops mhi_pci_pm_ops = {
  	SET_RUNTIME_PM_OPS(mhi_pci_runtime_suspend, mhi_pci_runtime_resume, NULL)
  #ifdef CONFIG_PM_SLEEP
