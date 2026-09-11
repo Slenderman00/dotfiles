@@ -36,6 +36,7 @@ distinction that matters most in a hurry:
 | `etc/udev/rules.d/99-disable-em160-rp-wakeup.rules` | PCI root port `00:1c.6` was waking the machine every ~90s via ACPI PME. Wakeup is disabled on the root port rather than pinning the modem in D0 — the D0 approach broke suspend and hurt WiFi throughput via RF coex. |
 | `waybar/.config/waybar/wwan-status.sh` | Status readout in the bar. |
 | ModemManager fork | See the README. The QMI slot-EID patch is load-bearing. |
+| `kernel/mhi-pci-generic/` | Patched MHI PCI driver (DKMS). Handles suspend, resume and recovery in the kernel. Once it is installed, the sleep hook symlink must go (item 16). |
 
 ## Failure modes already diagnosed — do not re-litigate
 
@@ -195,16 +196,54 @@ distinction that matters most in a hurry:
     (item 12), so a *failed* recovery deliberately leaves it held rather than
     stranding the device; the `pre` hook releases it before every suspend. (I13)
 
-## Why this is a script and not a kernel module
+16. **The unbind workaround can leave the modem without a driver, and that
+    looks exactly like a wedge.** On 2026-09-02 `post` was changed, on the
+    machine only and never in this repo, to exit straight away when WWAN is off
+    on purpose. The aim was to avoid blocking the resume while `user.slice` is
+    frozen. But `pre` had already unbound the driver, and nothing rebinds it
+    when the radio is turned back on. The modem sits on the bus as `1eac:100d`
+    in `D0`, perfectly healthy, with no driver, no `wwan0`, and nothing for
+    ModemManager to find.
 
-Because nothing here is a kernel problem the machine can solve on its own. The
-one genuine kernel-side issue — `mhi_pci_suspend()` returning `-EBUSY` — is
-worked around by unbinding the driver, which is a two-line sysfs write; a
-custom module would mean forking the MHI stack to get the same effect. Every
-other failure in this file's history was a policy question between
-ModemManager, NetworkManager and a user-visible on/off switch, which is exactly
-where userspace belongs. A kernel module would have made the 2026-08-10 bug
-worse: it would have fought NM from a place where NM's intent is invisible.
+    Seen twice in a row. On 2026-09-10 the radio went on at 10:22:17 and the
+    machine was rebooted 21 s later. On 2026-09-11 the radio went on at 07:21:46
+    and `check` then showed `PCI driver: UNBOUND`. `echo 0000:08:00.0 >
+    /sys/bus/pci/drivers/mhi-pci-generic/bind` is the whole fix. This is the
+    structural weakness of doing suspend handling from userspace: every early
+    exit in the hook is a path that can strand the driver. It is why suspend
+    handling has moved into the driver (below).
+
+## Moving suspend handling into the driver
+
+`kernel/mhi-pci-generic/` is a patched `mhi_pci_generic`, installed with DKMS.
+Its README has the details. It replaces the parts of this script that were only
+ever working around the driver:
+
+- **I3.** The suspend `-EBUSY` is not a mystery below ModemManager. The EM1xx
+  config uses sideband wake, so `dev_wake` never moves, and the only other
+  source in `mhi_pm_suspend()` is `pending_pkts`: an uplink transfer the modem
+  never completed. The driver now powers MHI down for system sleep, which is
+  exactly what the unbind did, and powers it back up on resume, without ever
+  unbinding.
+- **I4 / I12.** The cold-link fault is not a BAR that was never live. Before
+  `CHDBOFF` is read, power-up has already read `BHIOFF` (with a range check),
+  `EXECENV` and `MHISTATE`, and polled for `MHICTRL` RESET to clear. All of
+  those need real values to pass. So the BAR answers at first, and then stops
+  answering partway through power-up. From that point every read is all-ones:
+  the READY poll passes on a bogus `MHISTATUS`, and `CHDBOFF` fails the range
+  check. The likely cause is the link bouncing while the modem boots, but that
+  is inferred, not measured. It fits the evidence that a ≥2 s settle before
+  binding made the fault stop. The driver now waits for `CHDBOFF` to read back
+  the same sane value for a continuous window before it powers up. Recovery
+  restores config space and retries if the fault gets through anyway.
+- **I11.** Recovery retries with a device reset between attempts, where
+  upstream made one attempt and gave up silently.
+
+What stays in userspace is what was always policy: NM's switch (I6, I7), the
+dead-PDN `mmcli --reset` (I5), and the routes. The earlier argument against a
+kernel module was that it would fight NM from a place where NM's intent is
+invisible. That still holds, and it is why the patches only bring the device
+back to the state boot leaves it in, and never touch the radio.
 
 ---
 

@@ -1,0 +1,265 @@
+From 6fc6d69e57f8f4113ce8668116a455eb8c560f92 Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:10:06 +0200
+Subject: [PATCH 3/6] bus: mhi: host: pci_generic: Keep recovery out of system
+ sleep transitions
+
+The recovery work runs on system_long_wq, which is not freezable, and
+the first place a system sleep transition stops it is ->suspend. A
+recovery that is still running when the system starts going down, e.g.
+because the lid is closed shortly after a resume, carries on underneath
+the transition:
+
+ - inside pci_try_reset_function() it holds the device lock, so
+   device_prepare() waits for the whole reset and reset_done() power-up;
+ - a power-up adds MHI client devices below a parent that has already
+   been prepared;
+ - with the device in PBL or EDL, the MHI state machine requests a
+   firmware image, and storage may already have been suspended, while
+   ->suspend waits for all of it through cancel_work_sync().
+
+Separately, mhi_pci_runtime_suspend() cancels a queued recovery outright.
+If runtime PM is allowed again while a recovery is pending (userspace
+writing power/control, or the mission mode callback), autosuspend
+silently discards it and the device stays dead with nothing logged. And
+runtime suspend waiting for the worker in cancel_work_sync(), while the
+worker calls pm_runtime_forbid() and waits for that runtime suspend to
+finish, is a deadlock.
+
+Fix both:
+
+ - Record a recovery request in MHI_PCI_DEV_RECOVERY_PENDING and hold a
+   runtime PM reference from the request until the recovery has
+   finished. Runtime suspend then cannot happen with a recovery pending,
+   so it no longer needs to cancel one.
+ - Add ->prepare and ->complete. prepare sets MHI_PCI_DEV_RECOVERY_STOP,
+   which a running recovery checks before each step that can block for
+   long, and disables the work; complete re-enables it and re-queues a
+   recovery that was still pending, or was requested while disabled.
+   The freeze callback no longer needs to flush the work.
+
+Every run of the worker claims the request itself as well: a request
+queued while the previous run is finishing can observe PENDING still set
+and take no reference, and only then have that run clear it. Remove sets
+MHI_PCI_DEV_RECOVERY_STOP too, so that unbinding or shutting down does
+not wait out a whole recovery.
+---
+ drivers/bus/mhi/host/pci_generic.c | 108 ++++++++++++++++++++++++++---
+ 1 file changed, 99 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 57de9d9..5f8ed13 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1072,6 +1072,8 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
+ enum mhi_pci_device_status {
+ 	MHI_PCI_DEV_STARTED,
+ 	MHI_PCI_DEV_SUSPENDED,
++	MHI_PCI_DEV_RECOVERY_PENDING,
++	MHI_PCI_DEV_RECOVERY_STOP,
+ };
+ 
+ struct mhi_pci_device {
+@@ -1237,6 +1239,38 @@ static void mhi_pci_runtime_put(struct mhi_controller *mhi_cntrl)
+ 	pm_runtime_put(mhi_cntrl->cntrl_dev);
+ }
+ 
++/*
++ * A recovery holds a runtime PM reference from the moment it is requested
++ * until it has finished, so that autosuspend cannot tear it down halfway. The
++ * request itself is recorded in MHI_PCI_DEV_RECOVERY_PENDING, which lets
++ * mhi_pci_complete() re-issue one that arrived, or was cut short, while a
++ * system sleep transition had the worker disabled.
++ */
++static void mhi_pci_queue_recovery(struct mhi_pci_device *mhi_pdev)
++{
++	if (!test_and_set_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
++		pm_runtime_get_noresume(mhi_pdev->mhi_cntrl.cntrl_dev);
++
++	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++}
++
++static void mhi_pci_recovery_done(struct mhi_pci_device *mhi_pdev)
++{
++	struct device *dev = mhi_pdev->mhi_cntrl.cntrl_dev;
++
++	if (test_and_clear_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status)) {
++		/* Don't autosuspend a device that has only just come up */
++		pm_runtime_mark_last_busy(dev);
++		pm_runtime_put(dev);
++	}
++}
++
++/* A system sleep transition wants the worker out of the way */
++static bool mhi_pci_recovery_stopping(struct mhi_pci_device *mhi_pdev)
++{
++	return test_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
++}
++
+ static void mhi_pci_recovery_work(struct work_struct *work)
+ {
+ 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+@@ -1245,6 +1279,18 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
+ 	int err;
+ 
++	/* Still pending: mhi_pci_complete() queues it again */
++	if (mhi_pci_recovery_stopping(mhi_pdev))
++		return;
++
++	/*
++	 * A request can be queued while the previous run is finishing, after
++	 * it saw PENDING still set but before that run cleared it; claim it
++	 * here so that every run holds PENDING and the reference to the end.
++	 */
++	if (!test_and_set_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
++		pm_runtime_get_noresume(&pdev->dev);
++
+ 	dev_warn(&pdev->dev, "device recovery started\n");
+ 
+ 	if (!pdev->is_virtfn)
+@@ -1265,6 +1311,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	if (!mhi_pci_is_alive(mhi_cntrl))
+ 		goto err_try_reset;
+ 
++	if (mhi_pci_recovery_stopping(mhi_pdev))
++		return;
++
+ 	err = mhi_prepare_for_power_up(mhi_cntrl);
+ 	if (err)
+ 		goto err_try_reset;
+@@ -1280,14 +1329,19 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
+-	return;
++	goto out;
+ 
+ err_unprepare:
+ 	mhi_unprepare_after_power_down(mhi_cntrl);
+ err_try_reset:
++	if (mhi_pci_recovery_stopping(mhi_pdev))
++		return;
++
+ 	err = pci_try_reset_function(pdev);
+ 	if (err)
+ 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
++out:
++	mhi_pci_recovery_done(mhi_pdev);
+ }
+ 
+ static void health_check(struct timer_list *t)
+@@ -1302,7 +1356,7 @@ static void health_check(struct timer_list *t)
+ 
+ 	if (!mhi_pci_is_alive(mhi_cntrl)) {
+ 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
+-		queue_work(system_long_wq, &mhi_pdev->recovery_work);
++		mhi_pci_queue_recovery(mhi_pdev);
+ 		return;
+ 	}
+ 
+@@ -1473,7 +1527,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+ 	 */
+ 	if (!pdev->is_virtfn)
+ 		timer_shutdown_sync(&mhi_pdev->health_check_timer);
+-	cancel_work_sync(&mhi_pdev->recovery_work);
++
++	/* Stop a running recovery at its next step instead of waiting it out */
++	set_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
++	disable_work_sync(&mhi_pdev->recovery_work);
++	mhi_pci_recovery_done(mhi_pdev);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+ 		mhi_power_down(mhi_cntrl, true);
+@@ -1594,7 +1652,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
+ 
+ 	dev_err(&pdev->dev, "PCI slot reset done\n");
+ 
+-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++	mhi_pci_queue_recovery(mhi_pdev);
+ }
+ 
+ static const struct pci_error_handlers mhi_pci_err_handler = {
+@@ -1618,7 +1676,9 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+ 	if (!pdev->is_virtfn)
+ 		timer_delete(&mhi_pdev->health_check_timer);
+ 
+-	cancel_work_sync(&mhi_pdev->recovery_work);
++	/* No recovery to cancel: a pending one holds a runtime PM reference,
++	 * and system sleep has disabled the worker in mhi_pci_prepare().
++	 */
+ 
+ 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+ 			mhi_cntrl->ee != MHI_EE_AMSS)
+@@ -1687,12 +1747,41 @@ err_recovery:
+ 	 * procedure, trigger the recovery asynchronously to prevent system
+ 	 * suspend exit delaying.
+ 	 */
+-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++	mhi_pci_queue_recovery(mhi_pdev);
+ 	pm_runtime_mark_last_busy(dev);
+ 
+ 	return 0;
+ }
+ 
++static int __maybe_unused mhi_pci_prepare(struct device *dev)
++{
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++
++	/*
++	 * system_long_wq is not freezable, so a recovery would otherwise carry
++	 * on underneath the transition: holding the device lock through a
++	 * reset while the PM core waits for it, adding MHI devices below a
++	 * parent that is already prepared, or loading firmware from storage
++	 * that has since been suspended. Make a running recovery stop at its
++	 * next step, and keep the worker disabled until mhi_pci_complete().
++	 */
++	set_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
++	disable_work_sync(&mhi_pdev->recovery_work);
++
++	return 0;
++}
++
++static void __maybe_unused mhi_pci_complete(struct device *dev)
++{
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++
++	clear_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
++	enable_work(&mhi_pdev->recovery_work);
++
++	if (test_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
++		queue_work(system_long_wq, &mhi_pdev->recovery_work);
++}
++
+ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ {
+ 	int ret;
+@@ -1731,9 +1820,8 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
+ 	/* We want to stop all operations, hibernation does not guarantee that
+ 	 * device will be in the same state as before freezing, especially if
+ 	 * the intermediate restore kernel reinitializes MHI device with new
+-	 * context.
++	 * context. mhi_pci_prepare() has already stopped the recovery worker.
+ 	 */
+-	flush_work(&mhi_pdev->recovery_work);
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+ 		mhi_power_down(mhi_cntrl, true);
+ 		mhi_unprepare_after_power_down(mhi_cntrl);
+@@ -1747,7 +1835,7 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
+ 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+ 
+ 	/* Reinitialize the device */
+-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++	mhi_pci_queue_recovery(mhi_pdev);
+ 
+ 	return 0;
+ }
+@@ -1755,6 +1843,8 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
+ static const struct dev_pm_ops mhi_pci_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(mhi_pci_runtime_suspend, mhi_pci_runtime_resume, NULL)
+ #ifdef CONFIG_PM_SLEEP
++	.prepare = mhi_pci_prepare,
++	.complete = mhi_pci_complete,
+ 	.suspend = mhi_pci_suspend,
+ 	.resume = mhi_pci_resume,
+ 	.freeze = mhi_pci_freeze,

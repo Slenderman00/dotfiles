@@ -1,0 +1,320 @@
+From d1e4227deeeacab92d7e19875496f98ea6d184ba Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:15:29 +0200
+Subject: [PATCH 6/6] bus: mhi: host: pci_generic: Retry recovery with a device
+ reset between attempts
+
+The recovery worker makes one power-up attempt, falls back to a single
+pci_try_reset_function(), and if the power-up in reset_done() fails too
+it gives up, leaving the device bound but dead until the driver is
+rebound or the machine reboots.
+
+One reset is not enough for the Quectel EM160R-GL. In its recovery
+history on a ThinkPad X1 Carbon Gen 12, a first reset cycle never once
+brought the modem to mission mode (0 of 20) - it comes back in its
+bootloader or re-enumerates in EDL - while a second always did (17 of
+17). Those cycles were secondary bus resets issued from userspace, but
+they are what this recovery replaces.
+
+Turn the recovery work into delayed work, and have it re-queue itself
+with a growing delay until the device is started or
+MHI_PCI_RECOVERY_ATTEMPTS is reached. Each attempt is bounded on its
+own, and between attempts nothing holds the device lock. A system sleep
+transition disables the work as before, and starts a still-pending
+recovery over with a full set of attempts once it completes.
+
+Also, mhi_sync_power_up() is satisfied by any mission mode execution
+environment, including the EDL flash programmer. When a reset leaves the
+modem in EDL and a firehose image happens to be installed, recovery
+would stop there. For devices flagged amss_only, treat anything but
+AMSS as a failed power-up, so that recovery keeps going.
+
+Only the reset itself now runs under the device lock. For resets the
+recovery issues, reset_done() just restores config space and the worker
+powers the device up after pci_try_reset_function() returns, where it can
+stop for a sleep transition; otherwise device_prepare(), which waits for
+that lock, was also held up by the modem booting. A reset from outside
+the driver whose power-up fails in reset_done() now requests a recovery,
+since nothing else would bring the device back.
+
+Log which attempt succeeded, and when all of them failed, so the outcome
+is visible without dynamic debug.
+---
+ drivers/bus/mhi/host/pci_generic.c | 123 ++++++++++++++++++++++-------
+ 1 file changed, 96 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 183e011..57c18d3 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -28,6 +28,9 @@
+ #define MHI_PCI_MMIO_SETTLE_TIMEOUT_MS	15000
+ #define MHI_PCI_MMIO_POLL_MS		50
+ 
++#define MHI_PCI_RECOVERY_ATTEMPTS	4
++#define MHI_PCI_RECOVERY_BACKOFF_MS	2000
++
+ /* PCI VID definitions */
+ #define PCI_VENDOR_ID_THALES	0x1269
+ #define PCI_VENDOR_ID_QUECTEL	0x1eac
+@@ -58,6 +61,9 @@
+  * @mmio_settle_ms: Before powering up, wait for the MHI registers to read back
+  *		    consistently for this long (for devices whose register BAR
+  *		    can drop out again after first answering)
++ * @amss_only: The device is only expected to run its mission mode image, so
++ *	       coming up in any other execution environment (e.g. the EDL
++ *	       flash programmer) counts as a failed power-up
+  */
+ struct mhi_pci_dev_info {
+ 	const struct mhi_controller_config *config;
+@@ -75,6 +81,7 @@ struct mhi_pci_dev_info {
+ 	bool reset_on_remove;
+ 	bool sleep_power_down;
+ 	unsigned int mmio_settle_ms;
++	bool amss_only;
+ };
+ 
+ #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
+@@ -491,6 +498,7 @@ static const struct mhi_pci_dev_info mhi_quectel_em1xx_info = {
+ 	.sideband_wake = true,
+ 	.sleep_power_down = true,
+ 	.mmio_settle_ms = 2000,
++	.amss_only = true,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_quectel_rm5xx_info = {
+@@ -1089,18 +1097,21 @@ enum mhi_pci_device_status {
+ 	MHI_PCI_DEV_SUSPENDED,
+ 	MHI_PCI_DEV_RECOVERY_PENDING,
+ 	MHI_PCI_DEV_RECOVERY_STOP,
++	MHI_PCI_DEV_RECOVERY_RESET,
+ };
+ 
+ struct mhi_pci_device {
+ 	struct mhi_controller mhi_cntrl;
+ 	struct pci_saved_state *pci_state;
+-	struct work_struct recovery_work;
++	struct delayed_work recovery_work;
++	unsigned int recovery_attempt;
+ 	struct timer_list health_check_timer;
+ 	unsigned long status;
+ 	bool reset_on_remove;
+ 	bool sleep_power_down;
+ 	unsigned int bar_num;
+ 	unsigned int mmio_settle_ms;
++	bool amss_only;
+ };
+ 
+ static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
+@@ -1269,7 +1280,8 @@ static void mhi_pci_queue_recovery(struct mhi_pci_device *mhi_pdev)
+ 	if (!test_and_set_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
+ 		pm_runtime_get_noresume(mhi_pdev->mhi_cntrl.cntrl_dev);
+ 
+-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
++	/* Does not cut short the delay of a retry already pending */
++	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
+ }
+ 
+ static void mhi_pci_recovery_done(struct mhi_pci_device *mhi_pdev)
+@@ -1408,15 +1420,26 @@ static int mhi_pci_power_up(struct mhi_pci_device *mhi_pdev)
+ 		return err;
+ 	}
+ 
++	/* mhi_sync_power_up() is satisfied by any mission mode EE */
++	if (mhi_pdev->amss_only && mhi_cntrl->ee != MHI_EE_AMSS) {
++		dev_err(&pdev->dev, "came up in execution environment %d, not AMSS\n",
++			mhi_cntrl->ee);
++		mhi_power_down(mhi_cntrl, false);
++		mhi_unprepare_after_power_down(mhi_cntrl);
++		return -EIO;
++	}
++
+ 	return 0;
+ }
+ 
+ static void mhi_pci_recovery_work(struct work_struct *work)
+ {
+-	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
++	struct mhi_pci_device *mhi_pdev = container_of(to_delayed_work(work),
++						       struct mhi_pci_device,
+ 						       recovery_work);
+ 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
+ 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
++	unsigned int attempt;
+ 	int err;
+ 
+ 	/* Still pending: mhi_pci_complete() queues it again */
+@@ -1431,7 +1454,9 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	if (!test_and_set_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
+ 		pm_runtime_get_noresume(&pdev->dev);
+ 
+-	dev_warn(&pdev->dev, "device recovery started\n");
++	attempt = ++mhi_pdev->recovery_attempt;
++	dev_warn(&pdev->dev, "device recovery started (attempt %u/%u)\n",
++		 attempt, MHI_PCI_RECOVERY_ATTEMPTS);
+ 
+ 	if (!pdev->is_virtfn)
+ 		timer_delete(&mhi_pdev->health_check_timer);
+@@ -1456,31 +1481,60 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 		return;
+ 
+ 	err = mhi_pci_power_up(mhi_pdev);
+-	if (err)
+-		goto err_try_reset;
+-
+-	dev_dbg(&pdev->dev, "Recovery completed\n");
+-
+-	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+-
+-	if (!pdev->is_virtfn)
+-		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+-
+-	goto out;
++	if (!err)
++		goto started;
+ 
+ err_try_reset:
+ 	if (mhi_pci_recovery_stopping(mhi_pdev))
+ 		return;
+ 
++	/*
++	 * Only the reset itself runs under the device lock: reset_done() leaves
++	 * the power-up to us, so a sleep transition waiting for that lock in
++	 * device_prepare() is not also held up by the device booting.
++	 */
++	set_bit(MHI_PCI_DEV_RECOVERY_RESET, &mhi_pdev->status);
+ 	err = pci_try_reset_function(pdev);
+-	if (err)
+-		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
++	clear_bit(MHI_PCI_DEV_RECOVERY_RESET, &mhi_pdev->status);
+ 
+-	/* reset_done() gave up because a sleep transition began: still pending */
+-	if (mhi_pci_recovery_stopping(mhi_pdev) &&
+-	    !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
++	if (err) {
++		dev_err(&pdev->dev, "Reset failed: %d\n", err);
++	} else if (!mhi_pci_recovery_stopping(mhi_pdev)) {
++		if (!mhi_pdev->mmio_settle_ms && !mhi_pci_is_alive(mhi_cntrl))
++			dev_err(&pdev->dev, "reset failed\n");
++		else if (!mhi_pci_power_up(mhi_pdev))
++			goto started;
++	}
++
++	/* Still pending: mhi_pci_complete() queues it again */
++	if (mhi_pci_recovery_stopping(mhi_pdev))
+ 		return;
++
++	/*
++	 * One reset is often not enough: a wedged EM160R-GL typically comes
++	 * back from the first one in its bootloader or EDL, and only reaches
++	 * mission mode after another. Retry with a growing delay; while the
++	 * retry is pending nothing is holding the device lock or blocking a
++	 * sleep transition, which disables the work and re-queues it after.
++	 */
++	if (attempt < MHI_PCI_RECOVERY_ATTEMPTS) {
++		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
++				   msecs_to_jiffies(MHI_PCI_RECOVERY_BACKOFF_MS * attempt));
++		return;
++	}
++
++	dev_err(&pdev->dev, "Recovery failed after %u attempts\n", attempt);
++	goto out;
++
++started:
++	dev_info(&pdev->dev, "Recovery completed (attempt %u)\n", attempt);
++
++	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
++
++	if (!pdev->is_virtfn)
++		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ out:
++	mhi_pdev->recovery_attempt = 0;
+ 	mhi_pci_recovery_done(mhi_pdev);
+ }
+ 
+@@ -1554,7 +1608,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!mhi_pdev)
+ 		return -ENOMEM;
+ 
+-	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
++	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+ 
+ 	if (pdev->is_virtfn && info->vf_config)
+ 		mhi_cntrl_config = info->vf_config;
+@@ -1589,6 +1643,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	mhi_pdev->bar_num = info->bar_num;
+ 	mhi_pdev->mmio_settle_ms = info->mmio_settle_ms;
++	mhi_pdev->amss_only = info->amss_only;
+ 
+ 	mhi_pdev->sleep_power_down = info->sleep_power_down;
+ 	if (mhi_pdev->sleep_power_down) {
+@@ -1691,7 +1746,8 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+ 
+ 	/* Stop a running recovery at its next step instead of waiting it out */
+ 	set_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
+-	disable_work_sync(&mhi_pdev->recovery_work);
++	disable_delayed_work_sync(&mhi_pdev->recovery_work);
++	mhi_pdev->recovery_attempt = 0;
+ 	mhi_pci_recovery_done(mhi_pdev);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+@@ -1748,21 +1804,31 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
+ 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
+ 	pci_restore_state(pdev);
+ 
++	/* Reset by recovery, which powers up once it has dropped the lock */
++	if (test_bit(MHI_PCI_DEV_RECOVERY_RESET, &mhi_pdev->status))
++		return;
++
+ 	/* Is device status available ? A device with a settle time may still
+ 	 * be retraining its link after the reset; the settle wait covers that.
+ 	 */
+ 	if (!mhi_pdev->mmio_settle_ms && !mhi_pci_is_alive(mhi_cntrl)) {
+ 		dev_err(&pdev->dev, "reset failed\n");
+-		return;
++		goto err_recovery;
+ 	}
+ 
+ 	err = mhi_pci_power_up(mhi_pdev);
+ 	if (err)
+-		return;
++		goto err_recovery;
+ 
+ 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
++
++	return;
++
++err_recovery:
++	/* Reset from outside the driver: nothing else would bring it back */
++	mhi_pci_queue_recovery(mhi_pdev);
+ }
+ 
+ static pci_ers_result_t mhi_pci_error_detected(struct pci_dev *pdev,
+@@ -1920,7 +1986,10 @@ static int __maybe_unused mhi_pci_prepare(struct device *dev)
+ 	 * next step, and keep the worker disabled until mhi_pci_complete().
+ 	 */
+ 	set_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
+-	disable_work_sync(&mhi_pdev->recovery_work);
++	disable_delayed_work_sync(&mhi_pdev->recovery_work);
++
++	/* A recovery still pending starts over with a full set of attempts */
++	mhi_pdev->recovery_attempt = 0;
+ 
+ 	return 0;
+ }
+@@ -1930,10 +1999,10 @@ static void __maybe_unused mhi_pci_complete(struct device *dev)
+ 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+ 
+ 	clear_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
+-	enable_work(&mhi_pdev->recovery_work);
++	enable_delayed_work(&mhi_pdev->recovery_work);
+ 
+ 	if (test_bit(MHI_PCI_DEV_RECOVERY_PENDING, &mhi_pdev->status))
+-		queue_work(system_long_wq, &mhi_pdev->recovery_work);
++		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
+ }
+ 
+ /*

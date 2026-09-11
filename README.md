@@ -16,6 +16,7 @@ install order, and it covers the steps that are not files.
 | `setup/` | The bootstrap steps that are commands, not files | read it |
 | `templates/` | Files whose contents differ per machine or network | copy, fill in `%%PLACEHOLDERS%%` |
 | `modemmanager/` | Patches against the local ModemManager fork | apply before building — see below |
+| `kernel/` | Out-of-tree kernel module patches | DKMS — see `kernel/mhi-pci-generic/README.md` |
 | `packages/` | `pacman -Qqe` / `-Qqm` manifests | `pacman -S --needed - < packages/pkglist-explicit.txt` |
 | `docs/` | Why the hardware workarounds exist | read before changing them |
 
@@ -48,7 +49,8 @@ Installing the distro package will overwrite all of it and break the modem.
 
 | Where | What it fixes |
 |---|---|
-| `manual/usr/local/sbin/quectel-wwan-fix.sh` + `wwan-modem-fix.service` | Recovers the modem after cold boot and around suspend. [docs/wwan.md](docs/wwan.md) |
+| `kernel/mhi-pci-generic/` | Patched MHI PCI driver: the modem survives suspend, and recovers, without userspace unbinding it. [docs/wwan.md](docs/wwan.md) |
+| `manual/usr/local/sbin/quectel-wwan-fix.sh` + `wwan-modem-fix.service` | Recovers the modem after cold boot and around suspend. The suspend half is superseded by the kernel module above. [docs/wwan.md](docs/wwan.md) |
 | `99-wwan-fix-route` dispatcher script | The WWAN address arrives with `noprefixroute`; the subnet and default routes have to be added by hand |
 | `99-disable-em160-rp-wakeup.rules` | PCI root port behind the modem woke the machine every ~90 s |
 | `99-disable-snsl0028-wakeup.rules` | Sensor hub wakeup |

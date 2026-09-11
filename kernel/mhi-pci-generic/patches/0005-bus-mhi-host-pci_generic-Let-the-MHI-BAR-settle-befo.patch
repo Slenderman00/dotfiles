@@ -1,0 +1,336 @@
+From dd5e60e186677c686e4ce1a42521e02014f151b3 Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:13:43 +0200
+Subject: [PATCH 5/6] bus: mhi: host: pci_generic: Let the MHI BAR settle
+ before powering up
+
+After a power transition, a power-up of the Quectel EM160R-GL can fail
+part-way through:
+
+  mhi mhi0: CHDB offset: 0xffffffff is out of range: 0x...
+  mhi mhi0: Error configuring MMIO registers
+  mhi mhi0: MHI did not enter READY state
+
+after which the modem falls back to its primary bootloader. The BAR
+answered when power-up started - BHIOFF passed its range check and the
+MHICTRL reset poll saw the bit clear - and only then read all-ones.
+mhi_pci_is_alive() looks at config space only and cannot catch that.
+Waiting a couple of seconds before binding the driver made the fault
+go away.
+
+A related way to end up with an all-ones BAR is a reset that returns
+before the device is out of reset: ACPI _RST does not wait, so the
+config space restore that follows can be dropped, leaving memory
+decoding off and the BAR unprogrammed while the vendor ID still reads
+fine.
+
+For devices that set mmio_settle_ms, wait before powering up until
+CHDBOFF has read back the same value, within the bound mhi_init_mmio()
+enforces, for that long without a break, and restore config space
+whenever memory decoding or the BAR address turns out to have been lost.
+MMIO is only read once config space answers, so a link that is still
+down is waited out with config reads alone, and that wait replaces the
+mhi_pci_is_alive() check, which would otherwise give up on a device
+still retraining its link after a reset. Do this in probe, recovery and
+reset_done, through a common power-up helper. If it never settles in
+probe, stay bound and defer the power-up to recovery, which can reset
+the device, instead of failing the probe and leaving the device without
+a driver.
+
+Set it to 2000 ms for the EM1xx.
+---
+ drivers/bus/mhi/host/pci_generic.c | 184 +++++++++++++++++++++++++----
+ 1 file changed, 163 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 72b365d..183e011 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -23,6 +23,11 @@
+ 
+ #define HEALTH_CHECK_PERIOD (HZ * 2)
+ 
++/* Mirrors MHI_DEV_WAKE_DB in drivers/bus/mhi/host/internal.h */
++#define MHI_PCI_DEV_WAKE_DB		127
++#define MHI_PCI_MMIO_SETTLE_TIMEOUT_MS	15000
++#define MHI_PCI_MMIO_POLL_MS		50
++
+ /* PCI VID definitions */
+ #define PCI_VENDOR_ID_THALES	0x1269
+ #define PCI_VENDOR_ID_QUECTEL	0x1eac
+@@ -50,6 +55,9 @@
+  * @sleep_power_down: Power MHI fully down across system sleep and bring it back
+  *		      up from scratch on resume, instead of parking the device
+  *		      in M3 (for devices that cannot be trusted to reach M3)
++ * @mmio_settle_ms: Before powering up, wait for the MHI registers to read back
++ *		    consistently for this long (for devices whose register BAR
++ *		    can drop out again after first answering)
+  */
+ struct mhi_pci_dev_info {
+ 	const struct mhi_controller_config *config;
+@@ -66,6 +74,7 @@ struct mhi_pci_dev_info {
+ 	bool no_m3;
+ 	bool reset_on_remove;
+ 	bool sleep_power_down;
++	unsigned int mmio_settle_ms;
+ };
+ 
+ #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
+@@ -481,6 +490,7 @@ static const struct mhi_pci_dev_info mhi_quectel_em1xx_info = {
+ 	.mru_default = 32768,
+ 	.sideband_wake = true,
+ 	.sleep_power_down = true,
++	.mmio_settle_ms = 2000,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_quectel_rm5xx_info = {
+@@ -1089,6 +1099,8 @@ struct mhi_pci_device {
+ 	unsigned long status;
+ 	bool reset_on_remove;
+ 	bool sleep_power_down;
++	unsigned int bar_num;
++	unsigned int mmio_settle_ms;
+ };
+ 
+ static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
+@@ -1277,6 +1289,128 @@ static bool mhi_pci_recovery_stopping(struct mhi_pci_device *mhi_pdev)
+ 	return test_bit(MHI_PCI_DEV_RECOVERY_STOP, &mhi_pdev->status);
+ }
+ 
++/*
++ * A reset that does not wait for the device before returning (ACPI _RST does
++ * not) can make the config space restore that follows it land while the
++ * device is still in reset. The vendor ID reads back fine afterwards, but
++ * memory decoding is off and the BAR is unprogrammed, so every MHI register
++ * reads all-ones until the state is restored again.
++ */
++enum mhi_pci_config_state {
++	MHI_PCI_CONFIG_ABSENT,	/* config space not answering (yet) */
++	MHI_PCI_CONFIG_LOST,	/* answering, but decoding or BAR reset */
++	MHI_PCI_CONFIG_OK,
++};
++
++static enum mhi_pci_config_state mhi_pci_config_state(struct mhi_pci_device *mhi_pdev)
++{
++	struct pci_dev *pdev = to_pci_dev(mhi_pdev->mhi_cntrl.cntrl_dev);
++	int bar = PCI_BASE_ADDRESS_0 + 4 * mhi_pdev->bar_num;
++	u32 want = lower_32_bits(pci_bus_address(pdev, mhi_pdev->bar_num));
++	u16 cmd;
++	u32 addr;
++
++	if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
++	    pci_read_config_dword(pdev, bar, &addr) ||
++	    cmd == (u16)~0)
++		return MHI_PCI_CONFIG_ABSENT;
++
++	if (!(cmd & PCI_COMMAND_MEMORY) ||
++	    (addr & PCI_BASE_ADDRESS_MEM_MASK) != (want & PCI_BASE_ADDRESS_MEM_MASK))
++		return MHI_PCI_CONFIG_LOST;
++
++	return MHI_PCI_CONFIG_OK;
++}
++
++/*
++ * Config space answering is not proof that the MHI register BAR is usable.
++ * On the EM160R-GL a power-up can start with the registers answering, pass the
++ * MHICTRL reset poll, and then read all-ones from CHDBOFF a moment later
++ * ("CHDB offset: 0xffffffff is out of range"), after which the modem falls
++ * back to its bootloader. Waiting a couple of seconds before binding the
++ * driver made that stop, so wait for CHDBOFF to read back the same in-range
++ * value for mmio_settle_ms without a break, restoring config space whenever it
++ * turns out to have been lost.
++ */
++static int mhi_pci_wait_mmio_settled(struct mhi_pci_device *mhi_pdev)
++{
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
++	unsigned long timeout, stable_since = 0;
++	bool restored = false;
++	u32 chdb, seen = 0;
++
++	if (!mhi_pdev->mmio_settle_ms)
++		return 0;
++
++	timeout = jiffies + msecs_to_jiffies(MHI_PCI_MMIO_SETTLE_TIMEOUT_MS);
++
++	do {
++		if (mhi_pci_recovery_stopping(mhi_pdev))
++			return -EAGAIN;
++
++		switch (mhi_pci_config_state(mhi_pdev)) {
++		case MHI_PCI_CONFIG_ABSENT:
++			/* Link still down: don't touch MMIO, just wait */
++			seen = 0;
++			break;
++		case MHI_PCI_CONFIG_LOST:
++			if (!restored)
++				dev_warn(&pdev->dev, "config space lost, restoring it\n");
++			restored = true;
++			pci_load_saved_state(pdev, mhi_pdev->pci_state);
++			pci_restore_state(pdev);
++			seen = 0;
++			break;
++		case MHI_PCI_CONFIG_OK:
++			if (mhi_get_channel_doorbell_offset(mhi_cntrl, &chdb) || !chdb ||
++			    chdb >= mhi_cntrl->reg_len - (8 * MHI_PCI_DEV_WAKE_DB)) {
++				seen = 0;
++			} else if (chdb != seen) {
++				seen = chdb;
++				stable_since = jiffies;
++			} else if (time_after_eq(jiffies, stable_since +
++					msecs_to_jiffies(mhi_pdev->mmio_settle_ms))) {
++				return 0;
++			}
++			break;
++		}
++
++		msleep(MHI_PCI_MMIO_POLL_MS);
++	} while (time_before(jiffies, timeout));
++
++	dev_err(&pdev->dev, "MHI registers did not settle\n");
++
++	return -ETIMEDOUT;
++}
++
++/* Power MHI up from powered down; on failure it is left powered down */
++static int mhi_pci_power_up(struct mhi_pci_device *mhi_pdev)
++{
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
++	int err;
++
++	err = mhi_pci_wait_mmio_settled(mhi_pdev);
++	if (err)
++		return err;
++
++	err = mhi_prepare_for_power_up(mhi_cntrl);
++	if (err) {
++		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
++		return err;
++	}
++
++	err = mhi_sync_power_up(mhi_cntrl);
++	if (err) {
++		dev_err(&pdev->dev, "failed to power up MHI controller\n");
++		mhi_unprepare_after_power_down(mhi_cntrl);
++		return err;
++	}
++
++	return 0;
++}
++
+ static void mhi_pci_recovery_work(struct work_struct *work)
+ {
+ 	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+@@ -1314,20 +1448,17 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
+ 	pci_restore_state(pdev);
+ 
+-	if (!mhi_pci_is_alive(mhi_cntrl))
++	/* With a settle time, the settle wait also waits for config space */
++	if (!mhi_pdev->mmio_settle_ms && !mhi_pci_is_alive(mhi_cntrl))
+ 		goto err_try_reset;
+ 
+ 	if (mhi_pci_recovery_stopping(mhi_pdev))
+ 		return;
+ 
+-	err = mhi_prepare_for_power_up(mhi_cntrl);
++	err = mhi_pci_power_up(mhi_pdev);
+ 	if (err)
+ 		goto err_try_reset;
+ 
+-	err = mhi_sync_power_up(mhi_cntrl);
+-	if (err)
+-		goto err_unprepare;
+-
+ 	dev_dbg(&pdev->dev, "Recovery completed\n");
+ 
+ 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+@@ -1337,8 +1468,6 @@ static void mhi_pci_recovery_work(struct work_struct *work)
+ 
+ 	goto out;
+ 
+-err_unprepare:
+-	mhi_unprepare_after_power_down(mhi_cntrl);
+ err_try_reset:
+ 	if (mhi_pci_recovery_stopping(mhi_pdev))
+ 		return;
+@@ -1346,6 +1475,11 @@ err_try_reset:
+ 	err = pci_try_reset_function(pdev);
+ 	if (err)
+ 		dev_err(&pdev->dev, "Recovery failed: %d\n", err);
++
++	/* reset_done() gave up because a sleep transition began: still pending */
++	if (mhi_pci_recovery_stopping(mhi_pdev) &&
++	    !test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
++		return;
+ out:
+ 	mhi_pci_recovery_done(mhi_pdev);
+ }
+@@ -1453,6 +1587,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!pdev->is_virtfn)
+ 		mhi_pdev->reset_on_remove = info->reset_on_remove;
+ 
++	mhi_pdev->bar_num = info->bar_num;
++	mhi_pdev->mmio_settle_ms = info->mmio_settle_ms;
++
+ 	mhi_pdev->sleep_power_down = info->sleep_power_down;
+ 	if (mhi_pdev->sleep_power_down) {
+ 		/* ->suspend must run even if the device is runtime suspended */
+@@ -1489,6 +1626,17 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (err)
+ 		return err;
+ 
++	if (mhi_pci_wait_mmio_settled(mhi_pdev)) {
++		/* Stay bound and let recovery, which can reset the device,
++		 * bring it up, rather than failing the probe and leaving the
++		 * device without a driver.
++		 */
++		dev_warn(&pdev->dev, "deferring power up to recovery\n");
++		pm_runtime_forbid(&pdev->dev);
++		mhi_pci_queue_recovery(mhi_pdev);
++		goto enable_runtime_pm;
++	}
++
+ 	/* MHI bus does not power up the controller by default */
+ 	err = mhi_prepare_for_power_up(mhi_cntrl);
+ 	if (err) {
+@@ -1508,6 +1656,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
++enable_runtime_pm:
+ 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
+ 	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
+ 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
+@@ -1599,24 +1748,17 @@ static void mhi_pci_reset_done(struct pci_dev *pdev)
+ 	pci_load_saved_state(pdev, mhi_pdev->pci_state);
+ 	pci_restore_state(pdev);
+ 
+-	/* Is device status available ? */
+-	if (!mhi_pci_is_alive(mhi_cntrl)) {
++	/* Is device status available ? A device with a settle time may still
++	 * be retraining its link after the reset; the settle wait covers that.
++	 */
++	if (!mhi_pdev->mmio_settle_ms && !mhi_pci_is_alive(mhi_cntrl)) {
+ 		dev_err(&pdev->dev, "reset failed\n");
+ 		return;
+ 	}
+ 
+-	err = mhi_prepare_for_power_up(mhi_cntrl);
+-	if (err) {
+-		dev_err(&pdev->dev, "failed to prepare MHI controller\n");
+-		return;
+-	}
+-
+-	err = mhi_sync_power_up(mhi_cntrl);
+-	if (err) {
+-		dev_err(&pdev->dev, "failed to power up MHI controller\n");
+-		mhi_unprepare_after_power_down(mhi_cntrl);
++	err = mhi_pci_power_up(mhi_pdev);
++	if (err)
+ 		return;
+-	}
+ 
+ 	set_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status);
+ 	if (!pdev->is_virtfn)

@@ -1,0 +1,160 @@
+From 98c22a964755dfbe70dd326d730a9119fcfea2bc Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:11:28 +0200
+Subject: [PATCH 4/6] bus: mhi: host: pci_generic: Power MHI down across system
+ sleep for EM1xx
+
+On the Quectel EM160R-GL, mhi_pci_suspend() regularly fails with -EBUSY.
+The device uses sideband wake, so dev_wake never moves and the busy
+condition is pending_pkts: an uplink transfer the modem never completed
+(ModemManager's MBIM transactions time out at the same moment). The
+failure aborts the whole system suspend, and because nothing clears the
+stuck transfer the next attempt fails the same way: 684 suspend/resume
+cycles in 21 hours were observed on a ThinkPad X1 Carbon Gen 12. Waiting
+for ModemManager and NetworkManager to go idle, or disabling the modem
+outright, does not help.
+
+The only thing that reliably worked was unbinding the driver before
+suspend and rebinding it after resume, i.e. a full MHI power-down and a
+fresh power-up. Do that inside the driver instead, for devices flagged
+with sleep_power_down: tear MHI down on system suspend the way
+mhi_pci_remove() and mhi_pci_freeze() already do, and on resume request
+a recovery, which runs once the system is back up. Opt such devices out
+of direct-complete so that ->suspend runs even when the device is
+runtime suspended.
+
+This keeps the driver bound across sleep, so there is no window in which
+userspace can leave the device without a driver.
+
+One difference from the unbind workaround: an unbound device is left in
+D0 by the PCI core over suspend, while a bound one is put into D3hot (or
+D3cold where the platform allows) by pci_prepare_to_sleep(), here with
+MHI held in reset. The device already enters D3hot in normal operation
+through runtime suspend, and it is powered up from scratch afterwards
+either way.
+---
+ drivers/bus/mhi/host/pci_generic.c | 62 +++++++++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index 5f8ed13..72b365d 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -47,6 +47,9 @@
+  *		   of inband wake support (such as sdx24)
+  * @no_m3: M3 not supported
+  * @reset_on_remove: Set true for devices that require SoC during driver removal
++ * @sleep_power_down: Power MHI fully down across system sleep and bring it back
++ *		      up from scratch on resume, instead of parking the device
++ *		      in M3 (for devices that cannot be trusted to reach M3)
+  */
+ struct mhi_pci_dev_info {
+ 	const struct mhi_controller_config *config;
+@@ -62,6 +65,7 @@ struct mhi_pci_dev_info {
+ 	bool sideband_wake;
+ 	bool no_m3;
+ 	bool reset_on_remove;
++	bool sleep_power_down;
+ };
+ 
+ #define MHI_CHANNEL_CONFIG_UL(ch_num, ch_name, el_count, ev_ring) \
+@@ -476,6 +480,7 @@ static const struct mhi_pci_dev_info mhi_quectel_em1xx_info = {
+ 	.dma_data_width = 32,
+ 	.mru_default = 32768,
+ 	.sideband_wake = true,
++	.sleep_power_down = true,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_quectel_rm5xx_info = {
+@@ -1083,6 +1088,7 @@ struct mhi_pci_device {
+ 	struct timer_list health_check_timer;
+ 	unsigned long status;
+ 	bool reset_on_remove;
++	bool sleep_power_down;
+ };
+ 
+ static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
+@@ -1447,6 +1453,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!pdev->is_virtfn)
+ 		mhi_pdev->reset_on_remove = info->reset_on_remove;
+ 
++	mhi_pdev->sleep_power_down = info->sleep_power_down;
++	if (mhi_pdev->sleep_power_down) {
++		/* ->suspend must run even if the device is runtime suspended */
++		dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
++	}
++
+ 	if (info->edl_trigger)
+ 		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
+ 
+@@ -1782,12 +1794,43 @@ static void __maybe_unused mhi_pci_complete(struct device *dev)
+ 		queue_work(system_long_wq, &mhi_pdev->recovery_work);
+ }
+ 
++/*
++ * Tear MHI down for system sleep the same way driver removal and hibernation
++ * do, and let resume bring the device back through the recovery procedure.
++ *
++ * Some modems cannot be relied on to reach M3 when asked: an uplink transfer
++ * the device never completes leaves pending_pkts raised, mhi_pm_suspend()
++ * returns -EBUSY, and the whole system suspend is aborted, over and over.
++ * Unbinding the driver before suspend was the only reliable workaround, and a
++ * full power-down is what that amounted to.
++ */
++static void mhi_pci_sleep_power_down(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
++
++	if (!pdev->is_virtfn)
++		timer_delete_sync(&mhi_pdev->health_check_timer);
++
++	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
++		mhi_power_down(mhi_cntrl, true);
++		mhi_unprepare_after_power_down(mhi_cntrl);
++	}
++}
++
+ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ {
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+ 	int ret;
+ 
+ 	pm_runtime_disable(dev);
+ 
++	if (mhi_pdev->sleep_power_down) {
++		mhi_pci_sleep_power_down(dev);
++		return 0;
++	}
++
+ 	ret = mhi_pci_runtime_suspend(dev);
+ 	if (ret) {
+ 		/* The PM core does not call ->resume for a device whose
+@@ -1801,12 +1844,21 @@ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ 
+ static int __maybe_unused mhi_pci_resume(struct device *dev)
+ {
+-	int ret;
++	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
++	int ret = 0;
++
++	if (mhi_pdev->sleep_power_down) {
++		/* Runs from mhi_pci_complete(), once the system is back up */
++		dev_info(dev, "powering MHI back up after system sleep\n");
++		mhi_pci_queue_recovery(mhi_pdev);
++	} else {
++		/* Depending the platform, device may have lost power (d3cold),
++		 * we need to resume it now to check its state and recover when
++		 * necessary.
++		 */
++		ret = mhi_pci_runtime_resume(dev);
++	}
+ 
+-	/* Depending the platform, device may have lost power (d3cold), we need
+-	 * to resume it now to check its state and recover when necessary.
+-	 */
+-	ret = mhi_pci_runtime_resume(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	return ret;

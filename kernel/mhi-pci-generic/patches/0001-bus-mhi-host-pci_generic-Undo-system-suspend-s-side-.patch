@@ -1,0 +1,58 @@
+From 49b40d61c9bd06a2f3bd5c7f8315d41f7e2b2100 Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:06:31 +0200
+Subject: [PATCH 1/6] bus: mhi: host: pci_generic: Undo system suspend's side
+ effects when it fails
+
+mhi_pci_suspend() disables runtime PM and then returns whatever
+mhi_pci_runtime_suspend() returns. When that is an error (-EBUSY when the
+device refuses M3), the PM core aborts the transition but does not call
+->resume for the device whose ->suspend failed, so the disable is never
+balanced and runtime PM stays off until the driver is rebound.
+
+mhi_pci_runtime_suspend() has already stopped the health check timer by
+then, and nothing re-arms it either, so the device also goes unwatched
+from that point on.
+
+Re-enable runtime PM and re-arm the health check on the failure paths.
+---
+ drivers/bus/mhi/host/pci_generic.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index a738333..e84ec84 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1626,6 +1626,11 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+ 	if (err) {
+ 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
+ 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
++
++		/* The device stays up, so keep watching it */
++		if (!pdev->is_virtfn)
++			mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
++
+ 		return -EBUSY;
+ 	}
+ 
+@@ -1687,8 +1692,19 @@ err_recovery:
+ 
+ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ {
++	int ret;
++
+ 	pm_runtime_disable(dev);
+-	return mhi_pci_runtime_suspend(dev);
++
++	ret = mhi_pci_runtime_suspend(dev);
++	if (ret) {
++		/* The PM core does not call ->resume for a device whose
++		 * ->suspend failed, so nothing else would undo the disable.
++		 */
++		pm_runtime_enable(dev);
++	}
++
++	return ret;
+ }
+ 
+ static int __maybe_unused mhi_pci_resume(struct device *dev)

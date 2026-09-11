@@ -1,0 +1,34 @@
+From 70153aa05833eccaaf024242a92a23ee435e94c3 Mon Sep 17 00:00:00 2001
+From: Joar Heimonen <contact@joar.me>
+Date: Fri, 11 Sep 2026 08:07:12 +0200
+Subject: [PATCH 2/6] bus: mhi: host: pci_generic: Shut down the health check
+ timer on remove
+
+mhi_pci_remove() deletes the health check timer and then waits for the
+recovery work. If recovery completes while remove is waiting for it, the
+work re-arms the timer on its way out, and health_check() then runs two
+seconds later on the mhi_pci_device that devm freed when remove returned.
+
+Use timer_shutdown_sync(), which makes any later mod_timer() a no-op, so
+the order in which the timer and the work stop no longer matters.
+---
+ drivers/bus/mhi/host/pci_generic.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+index e84ec84..57de9d9 100644
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1468,8 +1468,11 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+ 	pm_runtime_forbid(&pdev->dev);
+ 	pci_disable_sriov(pdev);
+ 
++	/* Shut the timer down for good first: a recovery finishing while we
++	 * wait for it below re-arms it, and mhi_pdev is gone after remove.
++	 */
+ 	if (!pdev->is_virtfn)
+-		timer_delete_sync(&mhi_pdev->health_check_timer);
++		timer_shutdown_sync(&mhi_pdev->health_check_timer);
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
