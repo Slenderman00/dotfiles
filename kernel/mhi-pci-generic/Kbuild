@@ -1,0 +1,5 @@
+# Read by kbuild in preference to the Makefile, which is only the wrapper that
+# prepares src/ and calls kbuild. Keeping the two apart means nothing has to
+# guess which context it is in: DKMS passes KERNELRELEASE to the wrapper too.
+obj-m := mhi_pci_generic.o
+mhi_pci_generic-y := src/pci_generic.o

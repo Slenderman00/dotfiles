@@ -4,13 +4,8 @@
 #   make                      build for the running kernel
 #   make KVER=<release>       build for another installed kernel (what DKMS does)
 #   make KDIR=<build dir>     build against an unpacked headers tree
-
-ifneq ($(KERNELRELEASE),)
-
-obj-m := mhi_pci_generic.o
-mhi_pci_generic-y := src/pci_generic.o
-
-else
+#
+# The kbuild side is in Kbuild.
 
 KVER ?= $(shell uname -r)
 KDIR ?= /usr/lib/modules/$(KVER)/build
@@ -55,5 +50,3 @@ clean:
 	rm -f *.o *.ko *.mod *.mod.c .*.cmd .module-common.o Module.symvers modules.order
 
 .PHONY: modules check-baseline clean
-
-endif
