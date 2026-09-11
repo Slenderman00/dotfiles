@@ -14,7 +14,11 @@ KDIR ?= /usr/lib/modules/$(KVER)/build
 # checksum of the driver source, so a match means the kernel ships exactly the
 # file the patches were written against.
 BASELINE_SRCVERSION := F0448EDD86102DEB94D3F86
-STOCK_MODULE := $(firstword $(wildcard /usr/lib/modules/$(KVER)/kernel/drivers/bus/mhi/host/mhi_pci_generic.ko*))
+# Installing moves the stock module out of the way into DKMS's archive, so a
+# rebuild for the same kernel has to look for it there.
+STOCK_MODULE := $(firstword $(wildcard \
+	/usr/lib/modules/$(KVER)/kernel/drivers/bus/mhi/host/mhi_pci_generic.ko* \
+	/var/lib/dkms/mhi-pci-generic-em160r/original_module/$(KVER)/*/mhi_pci_generic.ko*))
 
 PATCHES := $(sort $(wildcard patches/*.patch))
 
